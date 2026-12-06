@@ -80,7 +80,6 @@ local local_player = players_service.LocalPlayer
 
 getgenv().Players_ESP = getgenv().Players_ESP or {}
 getgenv().ESP_CLAIMED = getgenv().ESP_CLAIMED or {}
-getgenv().RefreshAllElements = function() end
 
 local vec2 = Vector2.new
 local from_offset = UDim2.fromOffset
