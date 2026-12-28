@@ -63,6 +63,8 @@ Core.TextOffset = -2 -- Roboto Mono sits low in its line; lifts text to the refe
 Core.Animation = { Time = 0.3, Style = "Exponential", Direction = "Out" }
 Core.Flags = {} -- Flag -> current value
 Core.Options = {} -- Flag -> { Get = function, Set = function }
+Core.Controls = {}
+Core.Instant = false
 Core.Folder = "unnamed"
 Core.Unloaded = false
 
@@ -79,6 +81,20 @@ end
 
 function Core.OnUnload(Callback)
 	table.insert(UnloadCallbacks, Callback)
+end
+
+Core.Track = function(Control, Flag)
+	table.insert(Core.Controls, { Control = Control, Default = Control:Get() })
+	if Flag then
+		Core.Options[Flag] = {
+			Get = function()
+				return Control:Get()
+			end,
+			Set = function(Value, Silent)
+				Control:Set(Value, Silent)
+			end,
+		}
+	end
 end
 
 function Core.Bind(Object, Property, ThemeKey)
@@ -160,7 +176,8 @@ function Core.Tween(Object, Goal, Time)
 			Running[Property] = nil
 		end
 	end
-	Time = math.min(Time or Core.Animation.Time, Core.Animation.Time)
+	local Longest = if Core.Instant then 0 else Core.Animation.Time
+	Time = math.min(Time or Longest, Longest)
 	if Time <= 0 then
 		for Property, Value in Goal do
 			Object[Property] = Value
@@ -217,7 +234,7 @@ function Core.Unroll(Frame, Width, Height, Open, OnDone)
 		Frame.Size = UDim2.fromOffset(Width, 0)
 		Frame.Visible = true
 	end
-	local Time = Core.Animation.Time
+	local Time = if Core.Instant then 0 else Core.Animation.Time
 	local function Finish()
 		if Unrolling[Frame] ~= Token then
 			return
@@ -677,6 +694,22 @@ function Core.Clamp(Frame, Width, Height)
 	end
 end
 
+Core.Place = function(Frame)
+	return {
+		Get = function()
+			local Position, Screen = Frame.Position, Core.Gui.AbsoluteSize
+			return { Position.X.Scale, Position.X.Offset, Position.Y.Scale, Position.Y.Offset, Screen.X, Screen.Y }
+		end,
+		Set = function(_, Place)
+			local Screen = Core.Gui.AbsoluteSize
+			Frame.Position = UDim2.new(Place[1], Place[2], Place[3], Place[4])
+			if Place[5] ~= Screen.X or Place[6] ~= Screen.Y then
+				Core.Clamp(Frame, Frame.Size.X.Offset, Frame.Size.Y.Offset)
+			end
+		end,
+	}
+end
+
 -- True when nothing clickable or scrollable inside Panel lies under Position.
 function Core.IsBlank(Panel, Position, Touch)
 	for _, Object in Panel:GetDescendants() do
@@ -898,6 +931,7 @@ function Core.Unload()
 	table.clear(Destroying)
 	table.clear(ThemeBindings)
 	table.clear(LogListeners)
+	table.clear(Core.Controls)
 	if Core.Gui then
 		Core.Gui:Destroy()
 	end
@@ -911,7 +945,6 @@ end function __DARKLUA_BUNDLE_MODULES.a():typeof(__modImpl())local v=__DARKLUA_B
 
 local Icons = {
 	Home = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAWCAYAAADAQbwGAAAA+ElEQVR4nOWVPQ7CMAyFX0qREGfgcrB2YkPduAxcjImfFSGgNYp4AWOlbgfEgqXoybHzyUmdNIgIvmnFV2n4MbCkrgGcqXo+byKSGyW1lqfdqbWJww4PtlKwVkFXHhQdsCUX3wgTavSF8SwUyhlTK1OZNl1pZdYhV+HcgeWgC6/CBGscmIY2OWhQN6VhG8WJMKDlUl4LYGR7zSZpX9/NoOKBsSLXvDbZm7NxeEBr8YbslD8DMIVn8j5QbanfNiISz3lC3Zp4shen73G48pxa6qUnHxrY9TAG5qWPMBgYOmAJIro9hgCP3FraXhx7k3/IVHn6qOD/fgEPPAwJZJMim50AAAAASUVORK5CYII=",
-	Terminal = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAWCAYAAADAQbwGAAABN0lEQVR4nO2UPUoEQRCFv94dcFjQRBAMjExEwcwLeAJDA8/lFTyAGBpo6hE2EGFzRfBndmf6SWM1Nu3MzoibCBYUTP3w+s2r6naSWKWNVorGXwK8BF6BN2BuvljioV5Z/wtwEQGdDSWfTIjdD4gpkosMc8AA5lvyXVblv5yyCSAPVovAg2cxyoCCPQOHwJnpFXqagUwhaKgvayR5SdeSNiQdSJomtS6rDOfb2sT4GLgHtoEj4MbydZ+2xRLyY/M6Oax3b4ss9jaIW+AE2ALugD1gZoCBXQls9mnozZ8krUs6lfRutXNJhaRS0ljSjqTHNg1dy2J70283icPkp5EDMAH2EwnmwFr4iIBNiz7xEDdwscsUMJ+ab9nRvCcn4NLklS1x3XGPXTLleINk/Qt7XD4b/19sfmsfDRLjM5j9E4wAAAAASUVORK5CYII=",
 	Players = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAWCAYAAADAQbwGAAABrUlEQVR4nO2UP2tUURDFf/vWBP+ghREttFAICIIgWKhB/AKCINpY26n4JUQrLUTBxu9gp4XYiJUWKVUkFjYakYiCIZvN7k+unLfcPLYzjeCBy9w7c+6ZGea+11PZSjRbqsa/IthkfwFYBL4Dr4HTnaStXQBeASvAW+DypngZinpKXXczvqiH1UadiZ1Xv3V4G+pCdCZZbwAzwDDnAXAAuAKM4y/2KjAHrIU3BPrA9UnPUX6mjtVhMhbcU2fVveoxdb+6W31cVbaR/dO2QtLKzQQGsbdDuKMuJ9GKejf+RxV/rF6LzqTCg+rXkJbie+B0PEz8c8SW1UN1hWfUD8lWWrilzlVtjbIfpdKCfer9xAfqR/VsEdwGvAB2VE9pCTiaIXSfjfHPh9fPOgI8LzpF8DywPZdK8E0ITSVav9sesAo8AT4Bo8R+1lPurl3qYtVq237By0x/6l3Ufme15PJY1yI4jl1VTyQ+O+Uu3Qx/Rq+eU9+nqiJmbDm/q76MZlqFtVhPPan+qkRqtOcf6vHwm1qw/tu0U7wE7ATWM4Aavfj3ABfDbzYR/v+x+Vv8BqylmNrIS6n8AAAAAElFTkSuQmCC",
 	Keyboard = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAWCAYAAADAQbwGAAABJUlEQVR4nOWUMUoEQRBFXzs9irEgXsJbiGJgYOAJjDyCspgopmLoKQRj0/UiJuqKsJEyq1tS6y8ZGpYFZxKxoJmarurf/1d1dzIz+rSlXtH4K4CXgPU0rpKZfQB3wA2wDEx/QaoB9oGtDFTAELjuqHYd2HFAt1WgBo6BNdFPCwAi5xW4EAYB6LI/gQNgQ7IXNSxyHoEzYfwA1krY7CC5Lhn6breqRciZJzu6moARsFcyjIVPRbKzLu9m0uYxP2oHA7DS4sMOkjOtwk/kPwMPCh4B78Cb4hP9N4pl5b7I9/jMMRW0UrcayboHTotahsyh5s6BFfmOYdi3DfwZ6zgGDpTFaFcM4+pF1+edxalGbl297dnXzE7MbGzdbexY/jjw/x5Y+rQvlYDmeOuNhcQAAAAASUVORK5CYII=",
 	Info = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAWCAYAAADAQbwGAAABVElEQVR4nOWUQUoDQRBF/0wSszGClzAaj+IpIhrcihfxAtm4EHIKRcII6i6nkIjGRFxoZr60/MFKZWYIGNxYMBTdXfWmu6t+RySxTovXSsMfAGvyDQAnAIYAJgDmAJ4BXAE4NHHxEjHcob5Yfp/kLRdt7sZDknsuD9/1sAOSuySfDCR1oNTAxyR3XP4CsEnyQcEfBnZD8pzkJ8nMrAe7I7lRBjx2xwuAYF2tTzTOXNxRGTBRsD9msGnBXKr4xAIj09hTAC1Tr0xV7AN4BXCq+cjV9c3m2bJv+gYwMWcAHgULP0JZXuz+ZC3fyQGAbQDvSz1XkGeBI+3K72CmeXsdUByVVwjsa1f+tdiSWi41pvGR8n7MVKihvrJ9lrfIBcmBqW6+fl/Vh+FrSwFWKVmFUtpVSsk12VlBy8mqWq7J10n2JLsXAYO/ljLqRTC6xv6nLzZ+a1/iB6CZoQW3RAAAAABJRU5ErkJggg==",
@@ -964,18 +997,10 @@ local function Run(Callback, ...)
 	end)
 end
 
-local function Register(Options, Control)
-	local Flag = Options.Flag
-	if Flag then
-		Core.Flags[Flag] = Control:Get()
-		Core.Options[Flag] = {
-			Get = function()
-				return Control:Get()
-			end,
-			Set = function(Value, Silent)
-				Control:Set(Value, Silent)
-			end,
-		}
+local Register = function(Options, Control)
+	Core.Track(Control, Options.Flag)
+	if Options.Flag then
+		Core.Flags[Options.Flag] = Control:Get()
 	end
 end
 
@@ -1526,6 +1551,8 @@ local function StopCapture()
 		Bind.Show()
 	end
 end
+
+Elements.StopCapture = StopCapture
 
 local function StartDispatcher()
 	if Dispatching then
@@ -2352,6 +2379,7 @@ function Players.New(Options)
 		end,
 	})
 	Search.Box.Position = UDim2.fromOffset(6, Core.TextOffset + 1)
+	Core.Track(Search)
 
 	for _, Column in { { "Player", 8 }, { "Team", 146 }, { "Priority", 230 } } do
 		Core.Label(ListBody, {
@@ -2600,6 +2628,18 @@ function Players.New(Options)
 		AddPlayer(Player)
 	end
 	RefreshInfo()
+	Core.Track({
+		Get = function()
+			return Selected == nil and next(Priorities) == nil
+		end,
+		Set = function()
+			table.clear(Priorities)
+			Select(nil)
+			for Player in Rows do
+				RefreshRow(Player)
+			end
+		end,
+	})
 
 	return Window
 end
@@ -2682,6 +2722,7 @@ function Console.New(Options)
 	-- The reference insets this box's text further than the default.
 	Search.Box.Position = UDim2.fromOffset(10, Core.TextOffset + 1)
 	Search.Box.Size = UDim2.new(1, -20, 1, 0)
+	Core.Track(Search)
 
 	-- X is relative to the window body; squares line up with the reference.
 	for _, Filter in { { "Output", 238 }, { "Info", 302 }, { "Warning", 353 } } do
@@ -2695,6 +2736,7 @@ function Console.New(Options)
 				Refilter()
 			end,
 		})
+		Core.Track(Checkbox)
 		local Width = Core.TextWidth(Name) + 1
 		Core.Label(Window.Body, {
 			Name = Name .. "Label",
@@ -2854,245 +2896,6 @@ end
 
 return Console
 end function __DARKLUA_BUNDLE_MODULES.e():typeof(__modImpl())local v=__DARKLUA_BUNDLE_MODULES.cache.e if not v then v={c=__modImpl()}__DARKLUA_BUNDLE_MODULES.cache.e=v end return v.c end end do local function __modImpl()--!nonstrict
--- Editor window: a small Luau scratchpad with line numbers.
-
-
-local Core = __DARKLUA_BUNDLE_MODULES.a()
-local Elements = __DARKLUA_BUNDLE_MODULES.c()
-
-local Editor = {}
-
-local LineHeight -- equals the calibrated text size, set in New
-local CharWidth = 7
-local GutterWidth = 30
-local CodeX = 34 -- code origin inside the box
-local TextY = 6
-local ViewWidth = 509 - CodeX
-local ViewHeight -- TextY plus whole lines, set in New
-
-local DefaultSource = "-- luau\nprint('Hello World')"
-
-local function Execute(Source)
-	if not loadstring then
-		Core.Log("Error", "loadstring is not available")
-		return
-	end
-	local Success, Chunk, Problem = pcall(loadstring, Source, "=Editor")
-	if not Success or type(Chunk) ~= "function" then
-		Core.Log("Error", tostring(Success and Problem or Chunk))
-		return
-	end
-	task.spawn(function()
-		local Ran, RunProblem = pcall(Chunk)
-		if not Ran then
-			Core.Log("Error", tostring(RunProblem))
-		end
-	end)
-end
-
--- Options: X, Y, Default
-function Editor.New(Options)
-	Core.Init()
-	LineHeight = Core.TextSize
-	ViewHeight = TextY + math.floor((295 - TextY) / LineHeight) * LineHeight
-	Options = Options or {}
-
-	local Window = Core.Window({
-		Name = "Editor",
-		Title = "Editor",
-		X = Options.X or 230,
-		Y = Options.Y or 1005,
-		Width = 525,
-		Height = ViewHeight + 74,
-	})
-	local Body = Window.Body
-
-	local Outer, Fill = Core.Box(Body, {
-		Name = "Code",
-		Position = UDim2.fromOffset(6, 6),
-		Size = UDim2.fromOffset(511, ViewHeight + 2),
-		Border = "Outline1",
-		Color = "ConsoleBody",
-		Shade = false,
-	})
-	Fill.ClipsDescendants = true
-
-	Core.Create("Frame", {
-		Name = "Gutter",
-		BackgroundColor3 = Color3.new(0, 0, 0),
-		BackgroundTransparency = 0.88,
-		Size = UDim2.new(0, GutterWidth, 1, 0),
-		Parent = Fill,
-	})
-	local NumberClip = Core.Create("Frame", {
-		Name = "Numbers",
-		BackgroundTransparency = 1,
-		ClipsDescendants = true,
-		Size = UDim2.new(0, GutterWidth, 1, 0),
-		Parent = Fill,
-	})
-	local Numbers = Core.Label(NumberClip, {
-		Name = "LineNumbers",
-		Color = "InactiveText",
-		AlignX = "Right",
-		AlignY = "Top",
-		Position = UDim2.fromOffset(0, TextY + Core.TextOffset),
-		Size = UDim2.fromOffset(28, ViewHeight),
-	})
-	-- The number position is managed by scrolling, so set it after Label's own nudge.
-	Numbers.Position = UDim2.fromOffset(0, TextY + Core.TextOffset)
-
-	local Scroll = Core.Create("ScrollingFrame", {
-		Name = "Scroll",
-		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(CodeX, 0),
-		Size = UDim2.fromOffset(ViewWidth, ViewHeight),
-		CanvasSize = UDim2.fromOffset(ViewWidth, ViewHeight),
-		ScrollingDirection = Enum.ScrollingDirection.XY,
-		ScrollBarThickness = 2,
-		Parent = Fill,
-	})
-	Core.Bind(Scroll, "ScrollBarImageColor3", "Accent")
-	local Input = Core.Create("TextBox", {
-		Name = "Input",
-		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(0, TextY + Core.TextOffset),
-		Size = UDim2.fromOffset(ViewWidth, ViewHeight - TextY),
-		FontFace = Core.GetFont(),
-		TextSize = Core.TextSize,
-		Text = "",
-		MultiLine = true,
-		TextWrapped = false,
-		ClearTextOnFocus = false,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextYAlignment = Enum.TextYAlignment.Top,
-		TextStrokeTransparency = 0.6,
-		Parent = Scroll,
-	})
-	Core.Bind(Input, "TextColor3", "TitleText")
-
-	local LineCount = 0
-
-	-- Width and line count of the source.
-	local function Measure(Text)
-		local Lines = string.split(Text, "\n")
-		local Longest = 0
-		for _, Line in Lines do
-			Longest = math.max(Longest, utf8.len(Line) or #Line)
-		end
-		return #Lines, Longest * CharWidth
-	end
-
-	local function Resize()
-		local Count, Width = Measure(Input.Text)
-		if Count ~= LineCount then
-			LineCount = Count
-			local List = table.create(Count)
-			for Index = 1, Count do
-				List[Index] = tostring(Index)
-			end
-			Numbers.Text = table.concat(List, "\n")
-			Numbers.Size = UDim2.fromOffset(28, math.max(Count * LineHeight + LineHeight, ViewHeight))
-		end
-		local Bounds = Input.TextBounds
-		local CanvasWidth = math.max(ViewWidth, math.ceil(math.max(Width, Bounds.X)) + CharWidth + 4)
-		local CanvasHeight = math.max(ViewHeight, math.ceil(math.max(Count * LineHeight, Bounds.Y)) + TextY * 2)
-		Input.Size = UDim2.fromOffset(CanvasWidth, CanvasHeight - TextY)
-		Scroll.CanvasSize = UDim2.fromOffset(CanvasWidth, CanvasHeight)
-		local MaxX, MaxY = CanvasWidth - ViewWidth, CanvasHeight - ViewHeight
-		local Position = Scroll.CanvasPosition
-		if Position.X > MaxX or Position.Y > MaxY then
-			Scroll.CanvasPosition = Vector2.new(math.min(Position.X, MaxX), math.min(Position.Y, MaxY))
-		end
-	end
-
-	-- Scroll just far enough to keep the caret visible.
-	local function FollowCaret()
-		local Cursor = Input.CursorPosition
-		if Cursor < 1 or not Input:IsFocused() then
-			return
-		end
-		local Lines = string.split(string.sub(Input.Text, 1, Cursor - 1), "\n")
-		local X = (utf8.len(Lines[#Lines]) or #Lines[#Lines]) * CharWidth
-		local Y = TextY + (#Lines - 1) * LineHeight
-		local Position = Scroll.CanvasPosition
-		local ScrollX, ScrollY = Position.X, Position.Y
-		if X < ScrollX then
-			ScrollX = math.max(X - CharWidth * 4, 0)
-		elseif X + CharWidth > ScrollX + ViewWidth then
-			ScrollX = X + CharWidth * 4 - ViewWidth
-		end
-		if Y - TextY < ScrollY then
-			ScrollY = Y - TextY
-		elseif Y + LineHeight + TextY > ScrollY + ViewHeight then
-			ScrollY = Y + LineHeight + TextY - ViewHeight
-		end
-		local Canvas = Scroll.CanvasSize
-		Scroll.CanvasPosition = Vector2.new(
-			math.clamp(ScrollX, 0, math.max(Canvas.X.Offset - ViewWidth, 0)),
-			math.clamp(ScrollY, 0, math.max(Canvas.Y.Offset - ViewHeight, 0))
-		)
-	end
-
-	Input:GetPropertyChangedSignal("Text"):Connect(function()
-		-- Keep every glyph 7px wide: tabs become spaces and pasted carriage returns are dropped.
-		local Text = Input.Text
-		if string.find(Text, "[\t\r]") then
-			local Cursor = Input.CursorPosition
-			local Before = Cursor > 0 and string.sub(Text, 1, Cursor - 1) or ""
-			local function Clean(Value)
-				return (string.gsub(string.gsub(Value, "\r", ""), "\t", "    "))
-			end
-			Input.Text = Clean(Text)
-			if Cursor > 0 then
-				Input.CursorPosition = #Clean(Before) + 1
-			end
-			return
-		end
-		Resize()
-		FollowCaret()
-	end)
-	Input:GetPropertyChangedSignal("TextBounds"):Connect(Resize)
-	Input:GetPropertyChangedSignal("CursorPosition"):Connect(FollowCaret)
-	Scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
-		Numbers.Position = UDim2.fromOffset(0, TextY + Core.TextOffset - math.floor(Scroll.CanvasPosition.Y))
-	end)
-
-	Input.Text = Options.Default or DefaultSource
-	Resize()
-
-	Elements.MakeButton(Body, {
-		Name = "Execute",
-		Bold = true,
-		Position = UDim2.fromOffset(6, ViewHeight + 14),
-		Size = UDim2.fromOffset(77, 22),
-		Callback = function()
-			Execute(Input.Text)
-		end,
-	})
-	Elements.MakeButton(Body, {
-		Name = "Clear",
-		Bold = true,
-		Position = UDim2.fromOffset(89, ViewHeight + 14),
-		Size = UDim2.fromOffset(57, 22),
-		Callback = function()
-			Input.Text = ""
-			Scroll.CanvasPosition = Vector2.zero
-		end,
-	})
-
-	function Window.GetSource()
-		return Input.Text
-	end
-	function Window.SetSource(Text)
-		Input.Text = Text
-		Scroll.CanvasPosition = Vector2.zero
-	end
-	return Window
-end
-
-return Editor
-end function __DARKLUA_BUNDLE_MODULES.f():typeof(__modImpl())local v=__DARKLUA_BUNDLE_MODULES.cache.f if not v then v={c=__modImpl()}__DARKLUA_BUNDLE_MODULES.cache.f=v end return v.c end end do local function __modImpl()--!nonstrict
 -- ESP Preview window: a live 3D copy of the local player's character. Drag to rotate.
 -- A plain grey dummy stands in until the character exists.
 
@@ -3300,6 +3103,15 @@ function EspPreview.New(Options)
 	Window.Viewport = Viewport
 	Window.Camera = Camera
 	Window.Refresh = Refresh
+	Core.Track({
+		Get = function()
+			return { Yaw, Pitch }
+		end,
+		Set = function(_, Angles)
+			Yaw, Pitch = Angles[1], Angles[2]
+			Aim()
+		end,
+	})
 	return Window
 end
 
@@ -3659,6 +3471,14 @@ function Servers.New(Options)
 		CopyJoin(Success and JobId or "")
 	end)
 
+	Core.Track({
+		Get = function()
+			return Search.Text
+		end,
+		Set = function(_, Text)
+			Search.Text = Text
+		end,
+	})
 	Window.Refresh()
 	return Window
 end
@@ -3674,7 +3494,7 @@ local Icons = __DARKLUA_BUNDLE_MODULES.b()
 
 local Hud = {}
 
-local DockOrder = { "Home", "Terminal", "Players", "Keyboard", "Info", "Document", "Servers", "Person" }
+local DockOrder = { "Home", "Players", "Keyboard", "Info", "Document", "Servers", "Person" }
 local MaxText = 40
 
 local function Truncate(Text, Limit)
@@ -3988,6 +3808,15 @@ function Hud.Watermark(Options)
 		Status = Truncate(Text, MaxText)
 		Update()
 	end
+	Watermark.Place = {
+		Get = function()
+			return { AnchorX, AnchorY }
+		end,
+		Set = function(_, Place)
+			AnchorX, AnchorY = tonumber(Place[1]) or AnchorX, tonumber(Place[2]) or AnchorY
+			Update()
+		end,
+	}
 	return Watermark
 end
 
@@ -4021,6 +3850,7 @@ function Hud.KeybindList(Options)
 	local Shown = true
 	local FullHeight = 46
 	local Rows = {}
+	local Anchor = Frame.Position
 	local function Update()
 		local Entries = Elements.Keybinds or {}
 		local Width = 196
@@ -4055,6 +3885,7 @@ function Hud.KeybindList(Options)
 		FullHeight = if #Entries == 0 then 46 else 40 + #Entries * 14
 		if not Core.IsUnrolling(Frame) then
 			Frame.Size = UDim2.fromOffset(Width, FullHeight)
+			Frame.Position = Anchor
 			Core.Clamp(Frame, Width, FullHeight)
 		end
 	end
@@ -4080,10 +3911,23 @@ function Hud.KeybindList(Options)
 		end
 	end)
 
-	Core.Movable(Fill:FindFirstChild("Sink"), Frame)
+	Core.Movable(Fill:FindFirstChild("Sink"), Frame, {
+		OnMoved = function()
+			Anchor = Frame.Position
+		end,
+	})
 
 	return {
 		Frame = Frame,
+		Place = {
+			Get = function()
+				return { Anchor.X.Offset, Anchor.Y.Offset }
+			end,
+			Set = function(_, Place)
+				Anchor = UDim2.fromOffset(Place[1], Place[2])
+				Update()
+			end,
+		},
 		SetVisible = function(Visible)
 			if Shown ~= Visible then
 				Shown = Visible
@@ -4212,7 +4056,6 @@ local Core = __DARKLUA_BUNDLE_MODULES.a()
 local Elements = __DARKLUA_BUNDLE_MODULES.c()
 local Players = __DARKLUA_BUNDLE_MODULES.d()
 local Console = __DARKLUA_BUNDLE_MODULES.e()
-local Editor = __DARKLUA_BUNDLE_MODULES.f()
 local EspPreview = __DARKLUA_BUNDLE_MODULES.g()
 local Servers = __DARKLUA_BUNDLE_MODULES.h()
 local Hud = __DARKLUA_BUNDLE_MODULES.i()
@@ -4324,6 +4167,7 @@ function Library.LoadConfig(Name)
 		Core.Log("Error", "Config is damaged: " .. Name)
 		return false
 	end
+	Core.Instant = true
 	for Flag, Value in Data do
 		local Option = Core.Options[Flag]
 		if Option then
@@ -4335,6 +4179,7 @@ function Library.LoadConfig(Name)
 			end
 		end
 	end
+	Core.Instant = false
 	Core.Log("Info", "Loaded config " .. Name)
 	return true
 end
@@ -4356,6 +4201,7 @@ end
 -- Main window ----------------------------------------------------------------
 local Tabs = {}
 local ActiveTab
+local StartTab
 
 local PageHeight = 455
 
@@ -4556,6 +4402,39 @@ local function Fit(Window)
 	Frame.Position = UDim2.fromOffset(math.floor(X), math.floor(Y))
 end
 
+local Matches = function(Left, Right)
+	if type(Left) ~= "table" or type(Right) ~= "table" then
+		return Left == Right
+	end
+	for Index = 1, math.max(#Left, #Right) do
+		if Left[Index] ~= Right[Index] then
+			return false
+		end
+	end
+	return true
+end
+
+Library.Panic = function()
+	if not Library.Windows.Main or Core.Unloaded then
+		return
+	end
+	Core.ClosePopup()
+	Elements.StopCapture()
+	Core.Instant = true
+	for _, Entry in Core.Controls do
+		local Control, Default = Entry.Control, Entry.Default
+		if not Matches(Control:Get(), Default) then
+			local Success, Problem = pcall(Control.Set, Control, Default)
+			if not Success then
+				Core.Log("Warning", "Panic: " .. tostring(Problem))
+			end
+		end
+	end
+	SelectTab(StartTab)
+	Core.Instant = false
+	Core.Log("Info", "Everything is back to default")
+end
+
 local function BuildSettings()
 	local Windows = Library.Windows
 	local Watermark, KeybindList = Library.Watermark, Library.KeybindList
@@ -4612,6 +4491,10 @@ local function BuildSettings()
 		Callback = function()
 			Library.Unload()
 		end,
+	})
+	Script:Button({
+		Name = "Panic",
+		Callback = Library.Panic,
 	})
 
 	-- Menu
@@ -4701,13 +4584,13 @@ local function BuildSettings()
 	})
 	Library.ConsoleToggle = HudSection:Toggle({
 		Name = "Console",
-		Default = true,
+		Default = false,
 		Flag = "Console",
 		Callback = Windows.Console.SetVisible,
 	})
 	Library.KeybindToggle = HudSection:Toggle({
 		Name = "Keybind List",
-		Default = true,
+		Default = false,
 		Flag = "KeybindList",
 		Callback = KeybindList.SetVisible,
 	})
@@ -4803,7 +4686,6 @@ function Library.Start(Options)
 
 	Windows.Players = Players.New({})
 	Windows.Console = Console.New({})
-	Windows.Editor = Editor.New({})
 	Windows.Esp = EspPreview.New({})
 	Windows.Servers = Servers.New({ Fetch = Options.FetchServers })
 
@@ -4829,7 +4711,6 @@ function Library.Start(Options)
 		})
 	end
 	WindowItem("Home", Windows.Main)
-	WindowItem("Terminal", Windows.Editor)
 	WindowItem("Players", Windows.Players)
 	ToggleItem("Keyboard", "KeybindToggle")
 	ToggleItem("Info", "WatermarkToggle")
@@ -4858,17 +4739,28 @@ function Library.Start(Options)
 	for _, Window in Windows do
 		Fit(Window)
 	end
-	-- Small screens can't show every window at once: open the menu, leave the rest to the dock.
-	if Screen.X > 0 and (Screen.X < 1800 or Screen.Y < 950) then
-		-- Hide at once: nothing has been shown yet, so there is nothing to animate.
-		local Time = Core.Animation.Time
-		Core.Animation.Time = 0
-		for _, Window in { Windows.Players, Windows.Editor, Windows.Esp, Windows.Servers } do
-			Window.SetVisible(false)
-		end
-		Library.ConsoleToggle:Set(false)
-		Core.Animation.Time = Time
+	Core.Instant = true
+	for _, Window in Windows do
+		Window.SetVisible(Window == Windows.Main)
 	end
+	Library.KeybindList.SetVisible(false)
+	Core.Instant = false
+	for Name, Window in Windows do
+		Core.Track(Core.Place(Window.Frame), "Place" .. Name)
+		if Window ~= Windows.Console then
+			Core.Track({
+				Get = function()
+					return Window.Visible
+				end,
+				Set = function(_, Open)
+					Window.SetVisible(Open == true)
+				end,
+			}, "Open" .. Name)
+		end
+	end
+	Core.Track(Core.Place(Library.Dock.Frame), "PlaceDock")
+	Core.Track(Library.KeybindList.Place, "PlaceKeybindList")
+	Core.Track(Library.Watermark.Place, "PlaceWatermark")
 	Windows.Main.Focus()
 	Core.Connect(Core.Gui:GetPropertyChangedSignal("AbsoluteSize"), function()
 		for _, Window in Windows do
@@ -4884,7 +4776,8 @@ function Library.Start(Options)
 			Window.Animate(true)
 		end
 	end
-	SelectTab(FindTab(Options.Tab or "Main") or Main)
+	StartTab = FindTab(Options.Tab or "Main") or Main
+	SelectTab(StartTab)
 	Core.Log("Output", Library.Name .. " core loaded")
 	return Library
 end
