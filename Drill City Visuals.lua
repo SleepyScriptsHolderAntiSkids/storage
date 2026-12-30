@@ -20,6 +20,7 @@ local Files = {
 local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
+local TextService = game:GetService("TextService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -73,16 +74,19 @@ local NearDepth = 1
 local HeadHeight = 2.6
 local FootHeight = 3.3
 local BodyHeight = HeadHeight + FootHeight
-local SettingsTime = 0.1
-local SearchTime = 1
-local PlayerRate = 10
-local MarkerRate = 4
-local BuildLimit = 4
-local FadeSpeed = 8
-local AccurateRange = 250
-local LineRange = 1000
+local MinimumWidth = 4
+local MinimumHeight = 6
+local SettingsTime = 0.05
+local BuildTime = 0.004
+local BindTime = 0.5
+local SightTime = 0.05
+local HoldTime = 0.15
+local MarkerTime = 0.1
+local SearchTime = 0.25
 local LookingCosine = math.cos(math.rad(12))
-local ErrorPause = 2
+local LeavingCosine = math.cos(math.rad(18))
+local CheckTime = 1
+local FlickerLimit = 5
 local SlowTime = 0.05
 local SlowLimit = 10
 local StopTime = 2
@@ -103,6 +107,7 @@ local GameCrosshair = "rbxassetid://3259050989"
 local State = {
     Running = false,
     Paused = false,
+    Compiling = false,
     Version = 0,
     MarkerVersion = 0,
     ChamsVersion = 0,
@@ -110,10 +115,8 @@ local State = {
     EffectVersion = 0,
     ArrowVersion = 0,
     RadarVersion = 0,
-    Builds = 0,
-    PlayerTurns = 0,
-    PlayerIndex = 0,
-    MarkerTurns = 0,
+    BuildLeft = 0,
+    PaintLeft = 0,
     MarkerIndex = 0,
     LastDraw = 0,
     LastSearch = 0,
@@ -137,6 +140,7 @@ local State = {
 
 local Style = {
     Tones = {},
+    Rules = {},
     Players = {},
     Objects = { Groups = {} },
 }
@@ -150,7 +154,6 @@ local Records = {}
 local RecordList = {}
 local MarkerMap = {}
 local MarkerList = {}
-local Templates = {}
 local Hooks = {}
 local Remembered = {}
 local WatchedHits = {}
@@ -519,7 +522,7 @@ local Create = function(Class, Parent, Properties)
     return Object
 end
 
-local Protect = function(Name, Callback, ...)
+local Protect = LPH_NO_VIRTUALIZE(function(Name, Callback, ...)
     local Success, Message = pcall(Callback, ...)
 
     if Success then
@@ -534,7 +537,7 @@ local Protect = function(Name, Callback, ...)
     end
 
     return false
-end
+end)
 
 local Load = function(Module, ...)
     for _, Name in { ... } do
@@ -577,9 +580,9 @@ local Restore = function(Object, Property)
     end
 end
 
-local GetTool = function(Character)
+local GetTool = LPH_NO_VIRTUALIZE(function(Character)
     return Character and Character:FindFirstChildOfClass("Tool")
-end
+end)
 
 local IsGun = function(Item)
     return GunConfig.get(Item.Name) ~= nil
@@ -601,9 +604,9 @@ local GetPart = function(Object)
     return Object:IsA("Model") and Object.PrimaryPart or Object:FindFirstChildWhichIsA("BasePart", true)
 end
 
-local GetPosition = function(Part)
+local GetPosition = LPH_NO_VIRTUALIZE(function(Part)
     return Part:IsA("Attachment") and Part.WorldPosition or Part.Position
-end
+end)
 
 local Escape = function(Text)
     return (Text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
@@ -644,7 +647,7 @@ Settings.GetSet = function(Name)
 end
 
 Settings.Add = function(Name, Callback)
-    table.insert(Groups, { Name = Name, Callback = Callback, Values = {} })
+    table.insert(Groups, { Name = Name, Callback = Callback, Values = {}, NextRun = 0 })
 end
 
 Settings.Run = function(Group)
@@ -653,7 +656,7 @@ Settings.Run = function(Group)
     Protect(Group.Name, Group.Callback)
 end
 
-Settings.HasChanged = function(Group)
+Settings.HasChanged = LPH_NO_VIRTUALIZE(function(Group)
     for Name, Value in Group.Values do
         local Current = Flags[Name]
 
@@ -663,15 +666,26 @@ Settings.HasChanged = function(Group)
     end
 
     return false
-end
+end)
 
-Settings.Update = function()
+Settings.Update = LPH_NO_VIRTUALIZE(function()
+    local Now = os.clock()
+
+    if State.Compiling then
+        return
+    end
+
+    State.Compiling = true
+
     for _, Group in Groups do
-        if Settings.HasChanged(Group) then
+        if Now > Group.NextRun and Settings.HasChanged(Group) then
+            Group.NextRun = Now + SettingsTime
             Settings.Run(Group)
         end
     end
-end
+
+    State.Compiling = false
+end)
 
 Assets.DecodeSlowly = function(Data)
     local Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -745,6 +759,16 @@ Assets.LoadFont = function(Name, Entry)
     return Font.new(getcustomasset(Path))
 end
 
+Assets.WarmFont = function(Entry)
+    local Parameters = Instance.new("GetTextBoundsParams")
+
+    Parameters.Text = "\\"
+    Parameters.Size = Entry.Size
+    Parameters.Font = Entry.Face
+    Parameters.Width = math.huge
+    TextService:GetTextBoundsAsync(Parameters)
+end
+
 Assets.GetFont = function(Name)
     local Entry = Fonts[Name] or Fonts.Ubuntu
 
@@ -752,6 +776,11 @@ Assets.GetFont = function(Name)
         local Success, Face = pcall(Assets.LoadFont, Name, Entry)
 
         Entry.Face = Success and Face or Fonts.Ubuntu.Face
+    end
+
+    if not Entry.Warm then
+        Entry.Warm = true
+        task.spawn(Protect, "Fonts", Assets.WarmFont, Entry)
     end
 
     return Entry
@@ -873,6 +902,17 @@ Paint.Apply = function(Object, Property, Colors, Rotation)
     return Create("UIGradient", Object, { Color = Paint.Sequence(Colors), Rotation = Rotation or 0 })
 end
 
+Paint.ApplySlice = function(Frame, Colors, Start, Finish, Rotation)
+    if Paint.IsSolid(Colors) then
+        Frame.BackgroundColor3 = Colors[1]
+
+        return
+    end
+
+    Frame.BackgroundColor3 = White
+    Create("UIGradient", Frame, { Color = Paint.Slice(Colors, Start, Finish), Rotation = Rotation or 0 })
+end
+
 View.Set = LPH_NO_VIRTUALIZE(function(Target, Frame, FieldOfView, Width, Height)
     local Right, Up, Look = Frame.RightVector, Frame.UpVector, Frame.LookVector
     local Focal = Height / 2 / math.tan(math.rad(FieldOfView) / 2) / Look.Magnitude
@@ -926,6 +966,22 @@ Draw.Layer = function(Order)
     })
 end
 
+Draw.Group = function(Parent)
+    return Create("Frame", Parent, {
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        Visible = false,
+    })
+end
+
+Draw.Stick = function(Parent)
+    return Create("Frame", Parent, {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BackgroundColor3 = Black,
+        BorderSizePixel = 0,
+    })
+end
+
 Draw.Stroke = function(Parent, Thickness, Color)
     return Create("UIStroke", Parent, {
         Color = Color or Black,
@@ -934,9 +990,8 @@ Draw.Stroke = function(Parent, Thickness, Color)
     })
 end
 
-Draw.Ring = function(Parent, Name, Thickness, Inset, Color)
+Draw.Ring = function(Parent, Thickness, Inset, Color)
     local Frame = Create("Frame", Parent, {
-        Name = Name,
         BackgroundTransparency = 1,
         Position = UDim2.fromOffset(Inset, Inset),
         Size = UDim2.new(1, -2 * Inset, 1, -2 * Inset),
@@ -966,52 +1021,24 @@ Draw.Text = function(Parent, Name, Entry, Properties)
     return Label
 end
 
-Draw.Lines = function(Parent, Name, Paths, Colors, Thickness, Outline)
-    local Group = Create("Frame", Parent, {
-        Name = Name,
-        BackgroundTransparency = 1,
-        Size = UDim2.fromScale(1, 1),
-        Visible = false,
-    })
-
-    for Index = 1, Outline and #Paths * 2 or #Paths do
-        local Path = Paths[(Index - 1) % #Paths + 1]
-        local Line = Create("Frame", Group, {
-            AnchorPoint = Vector2.new(0.5, 0.5),
-            BackgroundColor3 = Black,
-            BorderSizePixel = 0,
-        })
-
-        if Index > #Paths or not Outline then
-            local Start, Finish = Paint.Sample(Colors, Path.Start), Paint.Sample(Colors, Path.Finish)
-
-            if Start == Finish then
-                Line.BackgroundColor3 = Start
-            else
-                Line.BackgroundColor3 = White
-                Create("UIGradient", Line, { Color = Paint.Slice(Colors, Path.Start, Path.Finish) })
-            end
-        end
-    end
-
-    return Group
-end
-
-Draw.ReadLines = function(Group, Count, Thickness)
-    local Frames = Group:GetChildren()
-    local Extra = #Frames - Count
+Draw.Lines = function(Parent, Paths, Look)
+    local Group = Draw.Group(Parent)
     local Lines = { Group = Group, Visible = false }
 
-    for Index = 1, Count do
+    for Index in Paths do
         Lines[Index] = {
-            Frame = Frames[Extra + Index],
-            Outline = Extra > 0 and Frames[Index] or nil,
-            Thickness = Thickness,
+            Outline = Look.Outline and Draw.Stick(Group) or nil,
+            Thickness = Look.Thickness,
             FromX = 0,
             FromY = 0,
             ToX = 0,
             ToY = 0,
         }
+    end
+
+    for Index, Path in Paths do
+        Lines[Index].Frame = Draw.Stick(Group)
+        Paint.ApplySlice(Lines[Index].Frame, Look.Colors, Path.Start, Path.Finish)
     end
 
     return Lines
@@ -1080,6 +1107,13 @@ Draw.Fade = LPH_NO_VIRTUALIZE(function(Fades, Alpha)
     end
 end)
 
+Draw.GetOpacity = LPH_NO_VIRTUALIZE(function(Distance, Limit, Lowest, Current)
+    local Opacity = math.clamp(1.2 - Distance / Limit, Lowest, 1)
+    local Steady = Opacity < 1 and math.abs(Opacity - Current) < 0.05
+
+    return Steady and Current or Opacity
+end)
+
 Tones.Compile = function()
     local Get = Settings.Get
 
@@ -1089,40 +1123,17 @@ Tones.Compile = function()
         Target = Get("ToneTarget") and Get("ToneTargetColor") or nil,
         Visible = Get("ToneVisible") and Get("ToneVisibleColor") or nil,
     }
-
-    State.ChamsVersion += 1
-    State.ArrowVersion += 1
-    Overlay.Invalidate()
 end
 
-Tones.Pick = function(Record)
-    if Style.Tones.Target and Options.GetTarget() == Record.Player then
-        return "Target"
+Tones.Pick = LPH_NO_VIRTUALIZE(function(Record)
+    local Colors = Style.Tones
+
+    if Colors.Target and Options.GetTarget() == Record.Player then
+        return Colors.Target
     end
 
-    if Style.Tones[Record.Priority] then
-        return Record.Priority
-    end
-
-    return Style.Tones.Visible and not Record.Blocked and "Visible" or "Default"
-end
-
-Tones.Apply = function(Colors, Tone)
-    local Color = Style.Tones[Tone]
-
-    return Color and { Color, Color, Color } or Colors
-end
-
-Overlay.Invalidate = function()
-    State.Version += 1
-
-    for _, Template in Templates do
-        Template.Holder:Destroy()
-        Template.Lines:Destroy()
-    end
-
-    table.clear(Templates)
-end
+    return Colors[Record.Priority] or not Record.Blocked and Colors.Visible or nil
+end)
 
 Overlay.CompileBox = function(Get)
     return {
@@ -1203,26 +1214,34 @@ Overlay.CompileLines = function(Name, Get)
     }
 end
 
+Overlay.CompileRules = function()
+    local Get = Settings.Get
+
+    Style.Rules = {
+        Enabled = Get("PlayerEsp") == true,
+        Own = Get("EspSelf"),
+        OnlyVisible = Get("EspOnlyVisible"),
+        HideFriendly = Get("EspHideFriendly"),
+        Distance = Get("EspDistance"),
+        Fade = Get("EspFade"),
+        Accurate = Get("EspBounds") == "Accurate",
+        Width = Settings.GetShare("EspWidth"),
+    }
+end
+
 Overlay.Compile = function()
     local Get = Settings.Get
-    local Look = { Enabled = Get("PlayerEsp") == true }
-
-    Look.Self = Get("EspSelf")
-    Look.OnlyVisible = Get("EspOnlyVisible")
-    Look.HideFriendly = Get("EspHideFriendly")
-    Look.Distance = Get("EspDistance")
-    Look.Fade = Get("EspFade")
-    Look.Accurate = Get("EspBounds") == "Accurate"
-    Look.Width = Settings.GetShare("EspWidth")
-    Look.Font = Assets.GetFont(Get("EspFont"))
-    Look.Case = TextCases[Get("EspCase")] or tostring
-    Look.Box = Get("EspBox") and Overlay.CompileBox(Get)
-    Look.Fill = Get("EspFill") and Overlay.CompileFill(Get)
-    Look.Health = Get("EspHealth") and Overlay.CompileHealth(Get)
-    Look.Flags = Get("EspFlags") and Overlay.CompileFlags(Get)
-    Look.Skeleton = Get("EspSkeleton") and Overlay.CompileLines("EspSkeleton", Get)
-    Look.Direction = Get("EspDirection") and Overlay.CompileLines("EspDirection", Get)
-    Look.Tracer = Get("EspTracer") and Overlay.CompileLines("EspTracer", Get)
+    local Look = {
+        Font = Assets.GetFont(Get("EspFont")),
+        Case = TextCases[Get("EspCase")] or tostring,
+        Box = Get("EspBox") and Overlay.CompileBox(Get),
+        Fill = Get("EspFill") and Overlay.CompileFill(Get),
+        Health = Get("EspHealth") and Overlay.CompileHealth(Get),
+        Flags = Get("EspFlags") and Overlay.CompileFlags(Get),
+        Skeleton = Get("EspSkeleton") and Overlay.CompileLines("EspSkeleton", Get),
+        Direction = Get("EspDirection") and Overlay.CompileLines("EspDirection", Get),
+        Tracer = Get("EspTracer") and Overlay.CompileLines("EspTracer", Get),
+    }
 
     if Look.Skeleton then
         Look.Skeleton.Head = Get("EspSkeletonHead")
@@ -1262,7 +1281,7 @@ Overlay.Compile = function()
     end
 
     Style.Players = Look
-    Overlay.Invalidate()
+    State.Version += 1
 end
 
 Overlay.GetCornerTimes = function(Corner, Length, Rotation)
@@ -1274,15 +1293,47 @@ Overlay.GetCornerTimes = function(Corner, Length, Rotation)
     return Paint.GetTime(StartX, StartY, Rotation), Paint.GetTime(FinishX, FinishY, Rotation)
 end
 
-Overlay.AddCorners = function(Holder, Box, Colors)
-    local Group = Create("Frame", Holder, {
-        Name = "Corners",
-        BackgroundTransparency = 1,
-        Size = UDim2.fromScale(1, 1),
+Overlay.AddPlace = function(Drawn, Object)
+    local Position, Size = Object.Position, Object.Size
+    local Place = {
+        Object = Object,
+        Sized = not Object:IsA("TextLabel"),
+        X = Position.X.Scale,
+        Y = Position.Y.Scale,
+        OffsetX = Position.X.Offset,
+        OffsetY = Position.Y.Offset,
+        Width = Size.X.Scale,
+        Height = Size.Y.Scale,
+        ExtraWidth = Size.X.Offset,
+        ExtraHeight = Size.Y.Offset,
+    }
+
+    table.insert(Drawn.Places, Place)
+
+    return Place
+end
+
+Overlay.AddTint = function(Drawn, Object, Property)
+    local Gradient = Object:FindFirstChildOfClass("UIGradient")
+    local Target = Gradient or Object
+    local Name = Gradient and "Color" or Property
+
+    table.insert(Drawn.Tinted, {
+        Object = Target,
+        Property = Name,
+        Original = Target[Name],
+        Blends = Gradient ~= nil,
     })
+end
+
+Overlay.AddCorners = function(Drawn, Box)
+    local Group = Create("Frame", Drawn.Holder, { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1) })
+
+    Overlay.AddPlace(Drawn, Group)
+    Drawn.CornerGradients = {}
 
     for Layer = Box.Outline and 1 or 0, 0, -1 do
-        for _, Corner in CornerLines do
+        for Index, Corner in CornerLines do
             local Thickness = Box.Thickness + Layer * 2
             local Line = Create("Frame", Group, {
                 AnchorPoint = Vector2.new(Corner.X, Corner.Y),
@@ -1293,38 +1344,42 @@ Overlay.AddCorners = function(Holder, Box, Colors)
                     or UDim2.new(0, Thickness, Box.Length, Layer * 2),
             })
 
-            if Layer == 0 and Paint.IsSolid(Colors) then
-                Line.BackgroundColor3 = Colors[1]
-            elseif Layer == 0 then
-                Line.BackgroundColor3 = White
-                Create("UIGradient", Line, {
-                    Color = Paint.Slice(Colors, Overlay.GetCornerTimes(Corner, Box.Length, Box.Rotation)),
-                    Rotation = Corner.Flat and 0 or 90,
-                })
+            if Layer == 0 then
+                local Start, Finish = Overlay.GetCornerTimes(Corner, Box.Length, Box.Rotation)
+
+                Paint.ApplySlice(Line, Box.Colors, Start, Finish, Corner.Flat and 0 or 90)
+                Overlay.AddTint(Drawn, Line, "BackgroundColor3")
+                Drawn.CornerGradients[Index] = Box.Moving and Line:FindFirstChildOfClass("UIGradient") or nil
             end
         end
     end
 end
 
-Overlay.AddBox = function(Holder, Box, Tone)
-    local Colors = Tones.Apply(Box.Colors, Tone)
-
+Overlay.AddBox = function(Drawn, Box)
     if Box.Kind == "Corners" then
-        Overlay.AddCorners(Holder, Box, Colors)
-    elseif Box.Kind == "Full" then
-        if Box.Outline then
-            Draw.Ring(Holder, "Outline", Box.Thickness + 2, Box.Thickness + 1, Black)
-        end
-
-        Paint.Apply(Draw.Ring(Holder, "Box", Box.Thickness, Box.Thickness, White), "Color", Colors, Box.Rotation)
+        Overlay.AddCorners(Drawn, Box)
     end
+
+    if Box.Kind ~= "Full" then
+        return
+    end
+
+    if Box.Outline then
+        Overlay.AddPlace(Drawn, Draw.Ring(Drawn.Holder, Box.Thickness + 2, Box.Thickness + 1, Black).Parent)
+    end
+
+    local Stroke = Draw.Ring(Drawn.Holder, Box.Thickness, Box.Thickness, White)
+    local Gradient = Paint.Apply(Stroke, "Color", Box.Colors, Box.Rotation)
+
+    Overlay.AddPlace(Drawn, Stroke.Parent)
+    Overlay.AddTint(Drawn, Stroke, "Color")
+    Drawn.BoxGradient = Box.Moving and Gradient or nil
 end
 
-Overlay.AddFill = function(Holder, Fill, Tone)
+Overlay.AddFill = function(Drawn, Fill)
     local Image = Fill.Glow and Assets.GetImage("Glow.png") or ""
     local Glows = Image ~= ""
-    local Object = Create(Glows and "ImageLabel" or "Frame", Holder, {
-        Name = "Fill",
+    local Object = Create(Glows and "ImageLabel" or "Frame", Drawn.Holder, {
         AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundColor3 = White,
         BackgroundTransparency = Glows and 1 or 0,
@@ -1332,16 +1387,19 @@ Overlay.AddFill = function(Holder, Fill, Tone)
         Position = UDim2.fromScale(0.5, 0.5),
         Size = Glows and UDim2.fromScale(1.3, 1.3) or UDim2.fromScale(1, 1),
     })
+    local Gradient = Create("UIGradient", Object, {
+        Color = Paint.Sequence(Fill.Colors),
+        Rotation = Fill.Rotation,
+        Transparency = Fill.Transparency,
+    })
 
     if Glows then
         Object.Image = Image
     end
 
-    Create("UIGradient", Object, {
-        Color = Paint.Sequence(Tones.Apply(Fill.Colors, Tone)),
-        Rotation = Fill.Rotation,
-        Transparency = Fill.Transparency,
-    })
+    Overlay.AddPlace(Drawn, Object)
+    Overlay.AddTint(Drawn, Object, "BackgroundColor3")
+    Drawn.FillGradient = Fill.Moving and Gradient or nil
 end
 
 Overlay.GetHealthColors = function(Health, Phase)
@@ -1362,11 +1420,10 @@ Overlay.GetHealthColors = function(Health, Phase)
     return ColorSequence.new(Keys)
 end
 
-Overlay.AddHealth = function(Holder, Health, Entry)
+Overlay.AddHealth = function(Drawn, Health, Entry)
     local Thickness = Health.Width + 2
     local Left = Health.Side == "Left"
-    local Back = Create("Frame", Holder, {
-        Name = "Health",
+    local Back = Create("Frame", Drawn.Holder, {
         BackgroundColor3 = Black,
         BorderSizePixel = 0,
         Position = Health.Flat and UDim2.new(0, -1, 1, 2)
@@ -1374,22 +1431,25 @@ Overlay.AddHealth = function(Holder, Health, Entry)
         Size = Health.Flat and UDim2.new(1, 2, 0, Thickness) or UDim2.new(0, Thickness, 1, 2),
     })
     local Bar = Create("Frame", Back, {
-        Name = "Bar",
         BackgroundColor3 = Health.Kind == "One Color" and Health.Colors[1] or White,
         BorderSizePixel = 0,
         Position = UDim2.fromOffset(1, 1),
         Size = UDim2.new(1, -2, 1, -2),
     })
 
+    Overlay.AddPlace(Drawn, Back)
+    Drawn.Bar = Bar
+
     if Health.Kind == "Gradient" or Health.Kind == "Rainbow" then
-        Create("UIGradient", Bar, {
+        local Gradient = Create("UIGradient", Bar, {
             Color = Overlay.GetHealthColors(Health, 0),
             Rotation = Health.Flat and 180 or 90,
         })
+
+        Drawn.BarGradient = Health.Moving and Gradient or nil
     end
 
-    Create("Frame", Bar, {
-        Name = "Cover",
+    Drawn.Cover = Create("Frame", Bar, {
         AnchorPoint = Vector2.new(1, 0),
         BackgroundColor3 = Black,
         BorderSizePixel = 0,
@@ -1398,64 +1458,68 @@ Overlay.AddHealth = function(Holder, Health, Entry)
     })
 
     if Health.Number then
-        Draw.Text(Back, "Number", Entry, {
+        Drawn.Number = Overlay.AddPlace(Drawn, Draw.Text(Drawn.Holder, "Number", Entry, {
             AnchorPoint = Vector2.new(Left and 1 or 0, 0.5),
-            Position = Left and UDim2.new(0, -2, 0, 0) or UDim2.new(1, 2, Health.Flat and 0.5 or 0, 0),
-        })
+            Position = Health.Flat and UDim2.new(1, 3, 1, Thickness / 2 + 2)
+                or UDim2.new(Left and 0 or 1, Left and -Thickness - 4 or Thickness + 4, 0, 0),
+        }))
     end
 end
 
-Overlay.AddTexts = function(Holder, Look, Tone)
-    local Below = Look.Health and Look.Health.Flat and Look.Health.Width + 4 or 1
+Overlay.AddTexts = function(Drawn, Look)
+    local Holder = Drawn.Holder
     local Aside = Look.Health and Look.Health.Side == "Right" and Look.Health.Width + 4 or 0
-    local Under = { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 1, Below), Visible = false }
+    local Under = { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(0.5, 1) }
 
     if Look.Title then
-        local Label = Draw.Text(Holder, "Title", Look.Title.Font, {
+        Drawn.Title = Draw.Text(Holder, "Title", Look.Title.Font, {
             AnchorPoint = Vector2.new(0.5, 1),
             Position = UDim2.new(0.5, 0, 0, -2),
         })
-
-        Paint.Apply(Label, "TextColor3", Tones.Apply(Look.Title.Colors, Tone))
+        Paint.Apply(Drawn.Title, "TextColor3", Look.Title.Colors)
+        Overlay.AddPlace(Drawn, Drawn.Title)
+        Overlay.AddTint(Drawn, Drawn.Title, "TextColor3")
     end
 
     if Look.Item then
-        Paint.Apply(Draw.Text(Holder, "Item", Look.Font, Under), "TextColor3", Look.Item.Colors)
-        Create("Frame", Holder, {
-            Name = "Picture",
+        Drawn.Item = Overlay.AddPlace(Drawn, Draw.Text(Holder, "Item", Look.Font, Under))
+        Drawn.Item.Object.Visible = false
+        Paint.Apply(Drawn.Item.Object, "TextColor3", Look.Item.Colors)
+        Drawn.Picture = Overlay.AddPlace(Drawn, Create("Frame", Holder, {
             AnchorPoint = Vector2.new(0.5, 0),
             BackgroundTransparency = 1,
+            Position = UDim2.fromScale(0.5, 1),
             Size = UDim2.fromOffset(Look.Item.Size, Look.Item.Size),
             Visible = false,
-        })
+        }))
     end
 
     if Look.Range then
-        Paint.Apply(Draw.Text(Holder, "Range", Look.Font, Under), "TextColor3", Look.Range.Colors)
+        Drawn.Range = Overlay.AddPlace(Drawn, Draw.Text(Holder, "Range", Look.Font, Under))
+        Paint.Apply(Drawn.Range.Object, "TextColor3", Look.Range.Colors)
     end
 
     if Look.Flags then
         local Offset = Look.Flags.Font.Offset
 
-        Draw.Text(Holder, "Flags", Look.Flags.Font, {
+        Drawn.Flags = Overlay.AddPlace(Drawn, Draw.Text(Holder, "Flags", Look.Flags.Font, {
             Position = UDim2.new(1, Offset.X + Aside + 2, 0, Offset.Y),
             RichText = true,
             TextXAlignment = Enum.TextXAlignment.Left,
-        })
+        }))
     end
 end
 
-Overlay.AddHead = function(Lines, Skeleton, Color)
-    local Circle = Create("Frame", Lines, {
-        Name = "Head",
+Overlay.AddHead = function(Drawn, Skeleton)
+    local Circle = Create("Frame", Drawn.Holder, {
         AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundTransparency = 1,
         Visible = false,
     })
-    local Rings = { Draw.Ring(Circle, "Ring", Skeleton.Thickness, 0, Color) }
+    local Rings = { Draw.Ring(Circle, Skeleton.Thickness, 0, Skeleton.Colors[1]) }
 
     if Skeleton.Outline then
-        table.insert(Rings, Draw.Ring(Circle, "Outline", Skeleton.Thickness + 2, 1, Black))
+        table.insert(Rings, Draw.Ring(Circle, Skeleton.Thickness + 2, 1, Black))
         Rings[2].Parent.ZIndex = 0
     end
 
@@ -1463,54 +1527,70 @@ Overlay.AddHead = function(Lines, Skeleton, Color)
         Ring.LineJoinMode = Enum.LineJoinMode.Round
         Create("UICorner", Ring.Parent, { CornerRadius = UDim.new(1, 0) })
     end
+
+    Overlay.AddTint(Drawn, Rings[1], "Color")
+    Drawn.Head = Circle
 end
 
-Overlay.AddLines = function(Lines, Look, Tone)
-    local Lists = { Skeleton = Bones, Direction = SingleLine, Tracer = SingleLine }
+Overlay.AddLines = function(Drawn, Name, Paths, Look)
+    local Lines = Draw.Lines(Drawn.Holder, Paths, Look)
 
-    for Name, Paths in Lists do
-        local Part = Look[Name]
+    for Index in Paths do
+        Overlay.AddTint(Drawn, Lines[Index].Frame, "BackgroundColor3")
+    end
 
-        if Part then
-            Draw.Lines(Lines, Name, Paths, Tones.Apply(Part.Colors, Tone), Part.Thickness, Part.Outline)
+    Drawn[Name] = Lines
+end
+
+Overlay.Build = function(Drawn, Look)
+    for Name, Paths in { Skeleton = Bones, Direction = SingleLine, Tracer = SingleLine } do
+        if Look[Name] then
+            Overlay.AddLines(Drawn, Name, Paths, Look[Name])
         end
     end
 
     if Look.Box and Look.Box.Kind == "3D" then
-        Draw.Lines(Lines, "Cube", CubeEdges, Tones.Apply(Look.Box.Colors, Tone), Look.Box.Thickness, Look.Box.Outline)
+        Overlay.AddLines(Drawn, "Cube", CubeEdges, Look.Box)
     end
 
     if Look.Skeleton and Look.Skeleton.Head then
-        Overlay.AddHead(Lines, Look.Skeleton, Tones.Apply(Look.Skeleton.Colors, Tone)[1])
+        Overlay.AddHead(Drawn, Look.Skeleton)
     end
-end
-
-Overlay.GetTemplate = function(Tone)
-    if Templates[Tone] then
-        return Templates[Tone]
-    end
-
-    local Look = Style.Players
-    local Holder = Create("Frame", nil, { BackgroundTransparency = 1, Visible = false })
-    local Lines = Create("Frame", nil, { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Visible = false })
 
     if Look.Fill then
-        Overlay.AddFill(Holder, Look.Fill, Tone)
+        Overlay.AddFill(Drawn, Look.Fill)
     end
 
     if Look.Box then
-        Overlay.AddBox(Holder, Look.Box, Tone)
+        Overlay.AddBox(Drawn, Look.Box)
     end
 
     if Look.Health then
-        Overlay.AddHealth(Holder, Look.Health, Look.Font)
+        Overlay.AddHealth(Drawn, Look.Health, Look.Font)
     end
 
-    Overlay.AddTexts(Holder, Look, Tone)
-    Overlay.AddLines(Lines, Look, Tone)
-    Templates[Tone] = { Holder = Holder, Lines = Lines }
+    Overlay.AddTexts(Drawn, Look)
+    Overlay.Stack(Drawn, Look)
+end
 
-    return Templates[Tone]
+Overlay.Stack = function(Drawn, Look)
+    local Offset = Look.Health and Look.Health.Flat and Look.Health.Width + 4 or 1
+    local Heights = {
+        { Drawn.Item, Look.Font.Height or Look.Font.Size },
+        { Drawn.Picture, Look.Item and Look.Item.Size or 0 },
+        { Drawn.Range, 0 },
+    }
+
+    for Index = 1, 3 do
+        local Place, Height = Heights[Index][1], Heights[Index][2]
+
+        if Place and Place.Object.Visible then
+            Place.OffsetY = Offset
+            Offset += Height + 1
+        end
+    end
+
+    Drawn.Left = nil
 end
 
 Overlay.GetTitle = function(Player, Title)
@@ -1526,117 +1606,101 @@ Overlay.GetTitle = function(Player, Title)
 end
 
 Overlay.Detach = function(Record)
-    local Drawn = Record.Drawn
-
-    if Drawn then
-        Drawn.Holder:Destroy()
-        Drawn.Lines:Destroy()
+    if Record.Drawn then
+        Record.Drawn.Holder:Destroy()
         Record.Drawn = nil
-    end
-end
-
-Overlay.ReadGradients = function(Drawn, Look)
-    local Holder = Drawn.Holder
-    local Corners = Holder:FindFirstChild("Corners")
-    local Fill = Holder:FindFirstChild("Fill")
-    local Box = Holder:FindFirstChild("Box")
-    local Lines = Corners and Corners:GetChildren() or {}
-
-    if Box and Look.Box.Moving then
-        Drawn.BoxGradient = Box:FindFirstChildWhichIsA("UIGradient", true)
-    end
-
-    if Fill and Look.Fill.Moving then
-        Drawn.FillGradient = Fill:FindFirstChildOfClass("UIGradient")
-    end
-
-    if Corners and Look.Box.Moving and not Paint.IsSolid(Look.Box.Colors) and not Style.Tones[Drawn.Tone] then
-        Drawn.CornerGradients = {}
-
-        for Index = 1, #CornerLines do
-            local Line = Lines[#Lines - #CornerLines + Index]
-
-            Drawn.CornerGradients[Index] = Line:FindFirstChildOfClass("UIGradient")
-        end
-    end
-end
-
-Overlay.ReadParts = function(Drawn, Look)
-    local Holder, Lines = Drawn.Holder, Drawn.Lines
-    local Health = Holder:FindFirstChild("Health")
-    local Box = Look.Box
-
-    Drawn.Title = Holder:FindFirstChild("Title")
-    Drawn.Item = Holder:FindFirstChild("Item")
-    Drawn.Picture = Holder:FindFirstChild("Picture")
-    Drawn.Range = Holder:FindFirstChild("Range")
-    Drawn.Flags = Holder:FindFirstChild("Flags")
-    Drawn.Head = Lines:FindFirstChild("Head")
-    Drawn.Skeleton = Look.Skeleton and Draw.ReadLines(Lines.Skeleton, #Bones, Look.Skeleton.Thickness)
-    Drawn.Direction = Look.Direction and Draw.ReadLines(Lines.Direction, 1, Look.Direction.Thickness)
-    Drawn.Tracer = Look.Tracer and Draw.ReadLines(Lines.Tracer, 1, Look.Tracer.Thickness)
-    Drawn.Cube = Box and Box.Kind == "3D" and Draw.ReadLines(Lines.Cube, #CubeEdges, Box.Thickness)
-
-    if Health then
-        Drawn.Bar = Health.Bar
-        Drawn.Cover = Health.Bar.Cover
-        Drawn.Number = Health:FindFirstChild("Number")
-        Drawn.BarGradient = Look.Health.Moving and Health.Bar:FindFirstChildOfClass("UIGradient")
-    end
-end
-
-Overlay.Sort = function(Record, Drawn)
-    local Order = 10000 - math.floor(Record.Distance)
-
-    if Drawn.Order ~= Order then
-        Drawn.Order = Order
-        Drawn.Holder.ZIndex = Order
-        Drawn.Lines.ZIndex = Order
     end
 end
 
 Overlay.Attach = function(Record)
     local Look = Style.Players
-    local Template = Overlay.GetTemplate(Record.Tone)
-    local Parent = Record.Parent or Layers.Players
     local Drawn = {
         Look = Look,
-        Tone = Record.Tone,
         Version = State.Version,
-        Holder = Template.Holder:Clone(),
-        Lines = Template.Lines:Clone(),
-        Applied = 1,
+        Holder = Draw.Group(nil),
         Visible = false,
+        Applied = 1,
+        Places = {},
+        Tinted = {},
+        Values = {},
     }
 
-    Overlay.Detach(Record)
-    Overlay.ReadParts(Drawn, Look)
-    Overlay.ReadGradients(Drawn, Look)
-    Drawn.Fades = Draw.ReadFades(Drawn.Holder, Drawn.Lines)
-    Drawn.Lines.Parent = Parent
-    Drawn.Holder.Parent = Parent
-    Record.Drawn = Drawn
+    Overlay.Build(Drawn, Look)
+    Drawn.Fades = Draw.ReadFades(Drawn.Holder)
 
     if Drawn.Title then
         Drawn.Title.Text = Look.Case(Overlay.GetTitle(Record.Player, Look.Title))
     end
 
-    Overlay.Sort(Record, Drawn)
-    Overlay.RefreshTexts(Record, Drawn)
+    Overlay.Detach(Record)
+    Drawn.Holder.Parent = Record.Parent or Layers.Players
+    Record.Drawn = Drawn
 
     return Drawn
 end
 
-Overlay.Hide = LPH_NO_VIRTUALIZE(function(Record)
+Overlay.GetDrawn = LPH_NO_VIRTUALIZE(function(Record)
     local Drawn = Record.Drawn
 
-    if Drawn and Drawn.Version ~= State.Version then
-        Overlay.Detach(Record)
-    elseif Drawn and Drawn.Visible then
-        Drawn.Visible = false
-        Drawn.Holder.Visible = false
-        Drawn.Lines.Visible = false
+    if Drawn and Drawn.Version == State.Version or State.BuildLeft <= 0 then
+        return Drawn
     end
+
+    local Start = os.clock()
+
+    Drawn = Overlay.Attach(Record)
+    State.BuildLeft -= os.clock() - Start
+
+    return Drawn
+end)
+
+Overlay.Show = LPH_NO_VIRTUALIZE(function(Drawn)
+    if not Drawn.Visible then
+        Drawn.Visible = true
+        Drawn.Holder.Visible = true
+    end
+end)
+
+Overlay.Hide = LPH_NO_VIRTUALIZE(function(Record, Problem)
+    local Drawn = Record.Drawn
+
+    if not Drawn or not Drawn.Visible then
+        return
+    end
+
+    Drawn.Visible = false
+    Drawn.Holder.Visible = false
+
+    if Problem then
+        Record.Hides += 1
+        Record.LastProblem = Problem
+    end
+end)
+
+Overlay.GetProblem = LPH_NO_VIRTUALIZE(function(Record)
+    local Rules = Style.Rules
+
+    if not Rules.Enabled then
+        return "turned off"
+    elseif not Record.Alive then
+        return "dead or not loaded"
+    elseif Record.Distance > Rules.Distance then
+        return "too far away"
+    elseif Record.Own and not Rules.Own then
+        return "yourself"
+    elseif Rules.HideFriendly and Record.Priority == "Friendly" then
+        return "friendly"
+    elseif Rules.OnlyVisible and Record.Blocked then
+        return "behind a wall"
+    end
+
+    return nil
+end)
+
+Overlay.GetOpacity = LPH_NO_VIRTUALIZE(function(Record)
+    local Rules = Style.Rules
+
+    return Rules.Fade and Draw.GetOpacity(Record.Distance, Rules.Distance, 0.3, Record.Opacity) or 1
 end)
 
 Overlay.Measure = LPH_NO_VIRTUALIZE(function(Record, Source)
@@ -1661,11 +1725,188 @@ Overlay.Measure = LPH_NO_VIRTUALIZE(function(Record, Source)
     return MinX, MinY, MaxX, MaxY
 end)
 
+Overlay.GetBox = LPH_NO_VIRTUALIZE(function(Record, Source)
+    local Rules = Style.Rules
+    local Offset = Record.Root.Position - Source.Position
+    local Depth = Offset:Dot(Source.Look)
+
+    if Depth < NearDepth then
+        return nil
+    end
+
+    local ScaleX, ScaleY = Source.FocalX / Depth, Source.FocalY / Depth
+    local X = Source.CenterX + Offset:Dot(Source.Right) * ScaleX
+    local Y = Source.CenterY - Offset:Dot(Source.Up) * ScaleY
+    local Width, Height = ScaleX * BodyHeight, ScaleY * BodyHeight
+
+    if X < -Width or Y < -Height or X > Source.Width + Width or Y > Source.Height + Height then
+        return nil
+    end
+
+    if Rules.Accurate and #Record.Body > 0 then
+        return Overlay.Measure(Record, Source)
+    end
+
+    local Half, Top = Width * Rules.Width / 2, Y - ScaleY * HeadHeight
+
+    return X - Half, Top, X + Half, Top + Height
+end)
+
+Overlay.Place = LPH_NO_VIRTUALIZE(function(Drawn, Left, Top, Width, Height)
+    if Drawn.Left == Left and Drawn.Top == Top and Drawn.Width == Width and Drawn.Height == Height then
+        return
+    end
+
+    Drawn.Left = Left
+    Drawn.Top = Top
+    Drawn.Width = Width
+    Drawn.Height = Height
+
+    for _, Place in Drawn.Places do
+        local Object = Place.Object
+
+        Object.Position = UDim2.fromOffset(
+            Left + Width * Place.X + Place.OffsetX,
+            Top + Height * Place.Y + Place.OffsetY
+        )
+
+        if Place.Sized then
+            Object.Size = UDim2.fromOffset(
+                math.max(Width * Place.Width + Place.ExtraWidth, 1),
+                math.max(Height * Place.Height + Place.ExtraHeight, 1)
+            )
+        end
+    end
+end)
+
+Overlay.Recolor = LPH_NO_VIRTUALIZE(function(Drawn, Tint)
+    Drawn.Tint = Tint
+
+    for _, Entry in Drawn.Tinted do
+        local Color = Tint and Entry.Blends and ColorSequence.new(Tint) or Tint
+
+        Entry.Object[Entry.Property] = Color or Entry.Original
+    end
+end)
+
+Overlay.UpdateGradients = LPH_NO_VIRTUALIZE(function(Drawn)
+    if Drawn.BoxGradient then
+        Drawn.BoxGradient.Rotation = State.BoxRotation
+    end
+
+    if Drawn.FillGradient then
+        Drawn.FillGradient.Rotation = State.FillRotation
+    end
+
+    for Index, Gradient in not Drawn.Tint and Drawn.CornerGradients or Nothing do
+        Gradient.Color = State.CornerColors[Index] or Gradient.Color
+    end
+end)
+
+Overlay.UpdateLook = LPH_NO_VIRTUALIZE(function(Record, Drawn)
+    local Order = 1000 - math.floor(Record.Distance / 10)
+
+    if Drawn.Order ~= Order then
+        Drawn.Order = Order
+        Drawn.Holder.ZIndex = Order
+    end
+
+    if Drawn.Tint ~= Record.Tint then
+        Overlay.Recolor(Drawn, Record.Tint)
+    end
+
+    if Drawn.Applied ~= Record.Opacity then
+        Drawn.Applied = Record.Opacity
+        Draw.Fade(Drawn.Fades, Record.Opacity)
+    end
+
+    Overlay.UpdateGradients(Drawn)
+end)
+
+Overlay.UpdateItem = function(Record, Drawn, Look)
+    local Tool = Record.Tool
+    local Name = Tool and Tool.Name or Record.Fake
+
+    Drawn.HeldItem = Tool or Name
+
+    local Picture = Name and Look.Item.Kind ~= "Text" and Pictures.Create(Name, Tool) or nil
+
+    Drawn.Item.Object.Text = Name and Look.Case(Name) or ""
+    Drawn.Item.Object.Visible = Name ~= nil and (Look.Item.Kind ~= "Picture" or Picture == nil)
+    Drawn.Picture.Object.Visible = Picture ~= nil
+
+    if Look.Item.Kind ~= "Text" then
+        Draw.Fade(Drawn.Fades, 1)
+        Drawn.Picture.Object:ClearAllChildren()
+
+        if Picture then
+            Picture.Size = UDim2.fromScale(1, 1)
+            Picture.Parent = Drawn.Picture.Object
+        end
+
+        Drawn.Fades = Draw.ReadFades(Drawn.Holder)
+        Drawn.Applied = 1
+    end
+
+    Overlay.Stack(Drawn, Look)
+end
+
+Overlay.GetFlagText = function(Flagged, Values)
+    local Lines = {}
+
+    for Index, Entry in Flagged.List do
+        if Values[Index] then
+            table.insert(Lines, Colorize(Escape(Flagged.Case(Values[Index])), Entry.Color))
+        end
+    end
+
+    return table.concat(Lines, "\n")
+end
+
+Overlay.UpdateFlags = LPH_NO_VIRTUALIZE(function(Record, Drawn, Flagged)
+    local Values, Changed = Drawn.Values, false
+
+    for Index, Entry in Flagged.List do
+        local Value = if Record.Fake then Entry.Status.Text else Status.Get(Record, Entry.Status)
+
+        if Values[Index] ~= Value then
+            Values[Index] = Value
+            Changed = true
+        end
+    end
+
+    if Changed then
+        Drawn.Flags.Object.Text = Overlay.GetFlagText(Flagged, Values)
+    end
+end)
+
+Overlay.UpdateTexts = LPH_NO_VIRTUALIZE(function(Record, Drawn)
+    local Look = Drawn.Look
+
+    if Drawn.Item and Drawn.HeldItem ~= (Record.Tool or Record.Fake) then
+        Overlay.UpdateItem(Record, Drawn, Look)
+    end
+
+    if Drawn.Range then
+        local Format = Look.Range.Format
+        local Distance = math.round(Record.Distance * Format.Scale)
+
+        if Drawn.Distance ~= Distance then
+            Drawn.Distance = Distance
+            Drawn.Range.Object.Text = string.format(Format.Text, Distance)
+        end
+    end
+
+    if Drawn.Flags then
+        Overlay.UpdateFlags(Record, Drawn, Look.Flags)
+    end
+end)
+
 Overlay.UpdateHealth = LPH_NO_VIRTUALIZE(function(Record, Drawn, Health, DeltaTime)
     local Goal = math.clamp(Record.Health / Record.MaxHealth, 0, 1)
     local Level = Record.Level + (Goal - Record.Level) * (1 - math.exp(-Health.Smoothness * DeltaTime))
 
-    if math.abs(Goal - Level) < 0.002 then
+    if not Drawn.Visible or math.abs(Goal - Level) < 0.002 then
         Level = Goal
     end
 
@@ -1687,18 +1928,9 @@ Overlay.UpdateHealth = LPH_NO_VIRTUALIZE(function(Record, Drawn, Health, DeltaTi
     end
 
     if Drawn.Number then
-        local Rounded = math.ceil(Level * Record.MaxHealth)
-
-        if Drawn.Rounded ~= Rounded then
-            Drawn.Rounded = Rounded
-            Drawn.Number.Text = tostring(Rounded)
-        end
-
-        if not Health.Flat then
-            local Position = Drawn.Number.Position
-
-            Drawn.Number.Position = UDim2.new(Position.X.Scale, Position.X.Offset, 1 - Level, 0)
-        end
+        Drawn.Number.Object.Text = tostring(math.ceil(Level * Record.MaxHealth))
+        Drawn.Number.Y = Health.Flat and 1 or 1 - Level
+        Drawn.Left = nil
     end
 end)
 
@@ -1796,119 +2028,7 @@ Overlay.UpdateTracer = LPH_NO_VIRTUALIZE(function(Drawn, Source, X, Y)
     Draw.Line(Source, Drawn.Tracer[1], FromX, FromY, X, Y)
 end)
 
-Overlay.UpdateGradients = LPH_NO_VIRTUALIZE(function(Drawn)
-    if Drawn.BoxGradient then
-        Drawn.BoxGradient.Rotation = State.BoxRotation
-    end
-
-    if Drawn.FillGradient then
-        Drawn.FillGradient.Rotation = State.FillRotation
-    end
-
-    for Index, Gradient in Drawn.CornerGradients or Nothing do
-        Gradient.Color = State.CornerColors[Index] or Gradient.Color
-    end
-end)
-
-Overlay.UpdateFade = LPH_NO_VIRTUALIZE(function(Record, Drawn, Goal, DeltaTime)
-    local Step = DeltaTime * FadeSpeed
-    local Alpha = Record.Alpha
-
-    Alpha = Alpha < Goal and math.min(Alpha + Step, Goal) or math.max(Alpha - Step, Goal)
-    Record.Alpha = Alpha
-
-    if Drawn.Applied ~= Alpha then
-        Drawn.Applied = Alpha
-        Draw.Fade(Drawn.Fades, Alpha)
-    end
-end)
-
-Overlay.Place = LPH_NO_VIRTUALIZE(function(Drawn, Left, Top, Width, Height)
-    if Drawn.Left ~= Left or Drawn.Top ~= Top then
-        Drawn.Left = Left
-        Drawn.Top = Top
-        Drawn.Holder.Position = UDim2.fromOffset(Left, Top)
-    end
-
-    if Drawn.Width ~= Width or Drawn.Height ~= Height then
-        Drawn.Width = Width
-        Drawn.Height = Height
-        Drawn.Holder.Size = UDim2.fromOffset(Width, Height)
-    end
-
-    if not Drawn.Visible then
-        Drawn.Visible = true
-        Drawn.Holder.Visible = true
-        Drawn.Lines.Visible = true
-    end
-end)
-
-Overlay.Update = LPH_NO_VIRTUALIZE(function(Record, Source, DeltaTime)
-    local Goal = Record.Shown and Record.Opacity or 0
-    local Drawn = Record.Drawn
-
-    if Goal == 0 and Record.Alpha == 0 then
-        Overlay.Hide(Record)
-
-        return
-    end
-
-    local Offset = Record.Root.Position - Source.Position
-    local Depth = Offset:Dot(Source.Look)
-    local ScaleX, ScaleY = Source.FocalX / math.max(Depth, NearDepth), Source.FocalY / math.max(Depth, NearDepth)
-    local X = Source.CenterX + Offset:Dot(Source.Right) * ScaleX
-    local Y = Source.CenterY - Offset:Dot(Source.Up) * ScaleY
-    local FullWidth, FullHeight = ScaleX * BodyHeight, ScaleY * BodyHeight
-
-    Record.OnScreen = Depth > NearDepth
-        and X > -FullWidth
-        and Y > -FullHeight
-        and X < Source.Width + FullWidth
-        and Y < Source.Height + FullHeight
-
-    if not Record.OnScreen then
-        Record.Alpha = Goal
-        Overlay.Hide(Record)
-
-        return
-    end
-
-    if not Drawn or Drawn.Version ~= State.Version or Drawn.Tone ~= Record.Tone then
-        if State.Builds > 0 and Goal > 0 then
-            State.Builds -= 1
-            Drawn = Overlay.Attach(Record)
-        elseif not Drawn then
-            return
-        end
-    end
-
-    local Look = Drawn.Look
-    local Width = math.max(math.round(FullWidth * Look.Width / 2) * 2, 4)
-    local Height = math.max(math.round(FullHeight), 6)
-    local Left = math.round(X) - Width / 2
-    local Top = math.round(Y - ScaleY * HeadHeight)
-
-    if Look.Accurate and Record.Distance < AccurateRange then
-        local MinX, MinY, MaxX, MaxY = Overlay.Measure(Record, Source)
-
-        Width = math.max(math.round((MaxX - MinX) / 2) * 2, 4)
-        Height = math.max(math.round(MaxY - MinY), 6)
-        Left = math.round((MinX + MaxX) / 2) - Width / 2
-        Top = math.round(MinY)
-    end
-
-    if Record.Humanoid then
-        Record.Health = Record.Humanoid.Health
-    end
-
-    Overlay.Place(Drawn, Left, Top, Width, Height)
-    Overlay.UpdateFade(Record, Drawn, Goal, DeltaTime)
-    Overlay.UpdateGradients(Drawn)
-
-    if Drawn.Bar then
-        Overlay.UpdateHealth(Record, Drawn, Look.Health, DeltaTime)
-    end
-
+Overlay.UpdateLines = LPH_NO_VIRTUALIZE(function(Record, Drawn, Source, X, Y)
     if Drawn.Skeleton then
         Overlay.UpdateSkeleton(Record, Drawn, Source)
     end
@@ -1922,8 +2042,41 @@ Overlay.Update = LPH_NO_VIRTUALIZE(function(Record, Source, DeltaTime)
     end
 
     if Drawn.Tracer then
-        Overlay.UpdateTracer(Drawn, Source, Left + Width / 2, Top + Height)
+        Overlay.UpdateTracer(Drawn, Source, X, Y)
     end
+end)
+
+Overlay.Update = LPH_NO_VIRTUALIZE(function(Record, Source, DeltaTime)
+    if Record.Problem then
+        Overlay.Hide(Record, Record.Problem)
+
+        return
+    end
+
+    local MinX, MinY, MaxX, MaxY = Overlay.GetBox(Record, Source)
+    local Drawn = MinX and Overlay.GetDrawn(Record)
+
+    if not Drawn then
+        Overlay.Hide(Record)
+
+        return
+    end
+
+    local Width = math.max(math.round((MaxX - MinX) / 2) * 2, MinimumWidth)
+    local Height = math.max(math.round(MaxY - MinY), MinimumHeight)
+    local Left = math.round((MinX + MaxX) / 2) - Width / 2
+    local Top = math.round(MinY)
+
+    Protect("Player texts", Overlay.UpdateTexts, Record, Drawn)
+
+    if Drawn.Bar then
+        Overlay.UpdateHealth(Record, Drawn, Drawn.Look.Health, DeltaTime)
+    end
+
+    Overlay.UpdateLook(Record, Drawn)
+    Overlay.Place(Drawn, Left, Top, Width, Height)
+    Overlay.UpdateLines(Record, Drawn, Source, Left + Width / 2, Top + Height)
+    Overlay.Show(Drawn)
 end)
 
 Overlay.Animate = LPH_NO_VIRTUALIZE(function(DeltaTime)
@@ -1952,172 +2105,60 @@ Overlay.Animate = LPH_NO_VIRTUALIZE(function(DeltaTime)
     end
 end)
 
+Overlay.Refresh = LPH_NO_VIRTUALIZE(function(Record, DeltaTime)
+    Record.Problem = Overlay.GetProblem(Record)
+    Record.Opacity = Overlay.GetOpacity(Record)
+    Overlay.Update(Record, World, DeltaTime)
+end)
+
 Overlay.Render = LPH_NO_VIRTUALIZE(function(DeltaTime)
-    State.Builds = BuildLimit
-    Overlay.Animate(DeltaTime)
+    State.BuildLeft = BuildTime
+    Protect("Moving colors", Overlay.Animate, DeltaTime)
 
     for _, Record in RecordList do
-        if not Protect("Players", Overlay.Update, Record, World, DeltaTime) then
-            Entities.Fail(Record)
+        if not Protect("Player ESP", Overlay.Refresh, Record, DeltaTime) then
+            Overlay.Hide(Record, "an error")
         end
     end
 end)
 
-Overlay.GetFlags = function(Record, Flagged)
-    local Lines = {}
-
-    for _, Entry in Flagged.List do
-        local Value = if Record.Fake then Entry.Status.Text else Status.Get(Record, Entry.Status)
-
-        if Value then
-            table.insert(Lines, Colorize(Escape(Flagged.Case(Value)), Entry.Color))
-        end
-    end
-
-    return table.concat(Lines, "\n")
-end
-
-Overlay.RefreshItem = function(Record, Drawn, Look)
-    local Tool = Record.Tool
-    local Name = Tool and Tool.Name or Record.Fake
-
-    if Drawn.HeldItem == (Tool or Name) then
-        return
-    end
-
-    Drawn.HeldItem = Tool or Name
-
-    local Picture = Name and Look.Item.Kind ~= "Text" and Pictures.Create(Name, Tool) or nil
-
-    Drawn.Item.Text = Name and Look.Case(Name) or ""
-    Drawn.Item.Visible = Name ~= nil and (Look.Item.Kind ~= "Picture" or Picture == nil)
-    Drawn.Picture.Visible = Picture ~= nil
-
-    if Look.Item.Kind ~= "Text" then
-        Draw.Fade(Drawn.Fades, 1)
-        Drawn.Picture:ClearAllChildren()
-
-        if Picture then
-            Picture.Size = UDim2.fromScale(1, 1)
-            Picture.Parent = Drawn.Picture
-        end
-
-        Drawn.Fades = Draw.ReadFades(Drawn.Holder, Drawn.Lines)
-        Drawn.Applied = 1
-    end
-
-    Overlay.Stack(Drawn, Look)
-end
-
-Overlay.Stack = function(Drawn, Look)
-    local Offset = Look.Health and Look.Health.Flat and Look.Health.Width + 4 or 1
-    local Heights = {
-        { Drawn.Item, Look.Font.Height or Look.Font.Size },
-        { Drawn.Picture, Look.Item and Look.Item.Size or 0 },
-        { Drawn.Range, 0 },
-    }
-
-    for Index = 1, 3 do
-        local Object, Height = Heights[Index][1], Heights[Index][2]
-
-        if Object and (Object.Visible or Object == Drawn.Range) then
-            Object.Position = UDim2.new(0.5, 0, 1, Offset)
-            Offset += Height + 1
-        end
-    end
-end
-
-Overlay.RefreshTexts = function(Record, Drawn)
-    local Look = Drawn.Look
-
-    if Drawn.Item then
-        Overlay.RefreshItem(Record, Drawn, Look)
-    end
-
-    if Drawn.Range then
-        local Range = Look.Range
-        local Text = string.format(Range.Format.Text, Record.Distance * Range.Format.Scale)
-
-        if Drawn.RangeText ~= Text then
-            Drawn.RangeText = Text
-            Drawn.Range.Text = Text
-            Drawn.Range.Visible = true
-        end
-    end
-
-    if Drawn.Flags then
-        local Text = Overlay.GetFlags(Record, Look.Flags)
-
-        if Drawn.FlagText ~= Text then
-            Drawn.FlagText = Text
-            Drawn.Flags.Text = Text
-        end
-    end
-end
-
-Overlay.Refresh = function(Record)
-    local Look = Style.Players
-    local Drawn = Record.Drawn
-    local Wanted = Look.Enabled
-        and Record.Alive
-        and Record.Distance <= Look.Distance
-        and (not Record.Own or Look.Self)
-        and not (Look.HideFriendly and Record.Priority == "Friendly")
-        and not (Look.OnlyVisible and Record.Blocked)
-
-    Record.Shown = Wanted
-
-    if not Wanted then
-        return
-    end
-
-    local Opacity = Look.Fade and math.clamp(1.2 - Record.Distance / Look.Distance, 0.3, 1) or 1
-
-    Record.Opacity = math.round(Opacity * 20) / 20
-
-    if Drawn and Record.OnScreen then
-        Overlay.Sort(Record, Drawn)
-        Overlay.RefreshTexts(Record, Drawn)
-    end
-end
-
-Status.Get = function(Record, Entry)
+Status.Get = LPH_NO_VIRTUALIZE(function(Record, Entry)
     if Entry.Attribute then
         return Record.Player:GetAttribute(Entry.Attribute) == true and Entry.Text or nil
     end
 
     return Status[Entry.Read](Record)
-end
+end)
 
-Status.Health = function(Record)
+Status.Health = LPH_NO_VIRTUALIZE(function(Record)
     return math.ceil(Record.Health) .. " HP"
-end
+end)
 
-Status.Relation = function(Record)
+Status.Relation = LPH_NO_VIRTUALIZE(function(Record)
     return Record.Priority ~= "Neutral" and Record.Priority or nil
-end
+end)
 
-Status.SafeZone = function(Record)
+Status.SafeZone = LPH_NO_VIRTUALIZE(function(Record)
     return Options.IsProtected(Record.Player) and "Safe zone" or nil
-end
+end)
 
-Status.Downed = function(Record)
+Status.Downed = LPH_NO_VIRTUALIZE(function(Record)
     return Record.Character:GetAttribute("Ragdolled") and "Downed" or nil
-end
+end)
 
-Status.Stance = function(Record)
+Status.Stance = LPH_NO_VIRTUALIZE(function(Record)
     local Stance = Record.Player:GetAttribute("Stance")
 
     return Stance == "Crouch" and "Crouching" or Stance == "Crawl" and "Crawling" or nil
-end
+end)
 
-Status.Car = function(Record)
+Status.Car = LPH_NO_VIRTUALIZE(function(Record)
     local Vehicle = Record.Humanoid and RidingVehicle.of(Record.Humanoid)
 
     return Vehicle and Describe.GetCarName(Vehicle) or nil
-end
+end)
 
-Status.Looking = function(Record)
+Status.Looking = LPH_NO_VIRTUALIZE(function(Record)
     local Own = Records[LocalPlayer]
     local Offset = Own and Own.Head and Own.Head.Position - Record.Head.Position
 
@@ -2125,28 +2166,32 @@ Status.Looking = function(Record)
         return nil
     end
 
-    return Record.Head.CFrame.LookVector:Dot(Offset.Unit) > LookingCosine and "Looking at you" or nil
-end
+    local Cosine = Record.Head.CFrame.LookVector:Dot(Offset.Unit)
 
-Status.Hidden = function(Record)
+    Record.Looking = Cosine > (Record.Looking and LeavingCosine or LookingCosine)
+
+    return Record.Looking and "Looking at you" or nil
+end)
+
+Status.Hidden = LPH_NO_VIRTUALIZE(function(Record)
     return Record.Blocked and "Behind a wall" or nil
-end
+end)
 
-Status.Ammo = function(Record)
+Status.Ammo = LPH_NO_VIRTUALIZE(function(Record)
     local Rounds = Record.Tool and Record.Tool:GetAttribute("Mag")
 
     return Rounds and Rounds .. (Rounds == 1 and " round" or " rounds") or nil
-end
+end)
 
-Status.Rank = function(Record)
+Status.Rank = LPH_NO_VIRTUALIZE(function(Record)
     return "Rank " .. tostring(Record.Player:GetAttribute("Rank") or 1)
-end
+end)
 
-Status.Crew = function(Record)
+Status.Crew = LPH_NO_VIRTUALIZE(function(Record)
     local Tag = Record.Player:GetAttribute("CrewTag")
 
     return type(Tag) == "string" and Tag ~= "" and Tag or nil
-end
+end)
 
 Pictures.CreateGun = function(Name, Item)
     local Icons = Modules.GunIcons
@@ -2197,12 +2242,12 @@ Arrows.Compile = function()
     State.ArrowVersion += 1
 end
 
-Arrows.Detach = function(Record)
+Arrows.Detach = LPH_NO_VIRTUALIZE(function(Record)
     if Record.Arrow then
         Record.Arrow.Holder:Destroy()
         Record.Arrow = nil
     end
-end
+end)
 
 Arrows.Attach = function(Record)
     local Look = Style.Arrows
@@ -2210,11 +2255,12 @@ Arrows.Attach = function(Record)
         AnchorPoint = Vector2.new(0.5, 0.5),
         BackgroundTransparency = 1,
         Size = UDim2.fromOffset(Look.Size, Look.Size),
+        Visible = false,
     })
     local Image = Create("ImageLabel", Holder, {
         BackgroundTransparency = 1,
         Image = Assets.GetImage("Arrow.png"),
-        ImageColor3 = Style.Tones[Record.Tone] or Look.Color,
+        ImageColor3 = Record.Tint or Look.Color,
         ImageTransparency = Look.Transparency,
         Size = UDim2.fromScale(1, 1),
     })
@@ -2223,8 +2269,9 @@ Arrows.Attach = function(Record)
     Record.Arrow = {
         Holder = Holder,
         Image = Image,
-        Tone = Record.Tone,
+        Tint = Record.Tint,
         Version = State.ArrowVersion,
+        Visible = false,
         Label = Look.Text and Draw.Text(Holder, "Distance", Look.Font, {
             AnchorPoint = Vector2.new(0.5, 0),
             Position = UDim2.new(0.5, 0, 1, 1),
@@ -2233,13 +2280,14 @@ Arrows.Attach = function(Record)
     Holder.Parent = Layers.Arrows
 end
 
-Arrows.Refresh = function(Record)
+Arrows.Refresh = LPH_NO_VIRTUALIZE(function(Record)
     local Look = Style.Arrows
     local Arrow = Record.Arrow
+    local Distance = Record.Distance
     local Wanted = Look.Enabled
         and Record.Alive
         and not Record.Own
-        and Record.Distance <= Look.Distance
+        and Distance <= Look.Distance
         and not (Look.HideFriendly and Record.Priority == "Friendly")
 
     if not Wanted then
@@ -2248,15 +2296,21 @@ Arrows.Refresh = function(Record)
         return
     end
 
-    if not Arrow or Arrow.Version ~= State.ArrowVersion or Arrow.Tone ~= Record.Tone then
+    if not Arrow or Arrow.Version ~= State.ArrowVersion then
         Arrows.Attach(Record)
         Arrow = Record.Arrow
     end
 
-    if Arrow.Label then
-        Arrow.Label.Text = tostring(math.round(Record.Distance))
+    if Arrow.Tint ~= Record.Tint then
+        Arrow.Tint = Record.Tint
+        Arrow.Image.ImageColor3 = Record.Tint or Look.Color
     end
-end
+
+    if Arrow.Label and Arrow.Distance ~= math.round(Distance) then
+        Arrow.Distance = math.round(Distance)
+        Arrow.Label.Text = tostring(Arrow.Distance)
+    end
+end)
 
 Arrows.Update = LPH_NO_VIRTUALIZE(function(Record, Radius, Transparency)
     local Arrow = Record.Arrow
@@ -2328,45 +2382,51 @@ Chams.Compile = function()
     State.ChamsVersion += 1
 end
 
-Chams.Detach = function(Record)
+Chams.StopPulse = LPH_NO_VIRTUALIZE(function(Record)
     if Record.Pulse then
         Record.Pulse:Cancel()
         Record.Pulse = nil
     end
+end)
+
+Chams.Detach = LPH_NO_VIRTUALIZE(function(Record)
+    Chams.StopPulse(Record)
 
     if Record.Highlight then
         Record.Highlight:Destroy()
         Record.Highlight = nil
+        Record.HighlightVersion = nil
     end
+end)
+
+Chams.Recolor = function(Record, Look)
+    local Tint = not Record.Own and Record.Tint or nil
+
+    Record.HighlightTint = Record.Tint
+    Record.Highlight.FillColor = Tint or Look.Fill
+    Record.Highlight.OutlineColor = Tint or Look.Outline
 end
 
-Chams.Attach = function(Record, Look)
-    local Tone = not Record.Own and Style.Tones[Record.Tone]
+Chams.Restyle = function(Record, Look)
+    local Highlight = Record.Highlight
 
-    Chams.Detach(Record)
-    Record.Highlight = Create("Highlight", nil, {
-        Adornee = Record.Character,
-        DepthMode = Look.Walls,
-        FillColor = Tone or Look.Fill,
-        FillTransparency = Look.FillTransparency,
-        OutlineColor = Tone or Look.Outline,
-        OutlineTransparency = Look.OutlineTransparency,
-    })
-    Record.HighlightTone = Record.Tone
+    Chams.StopPulse(Record)
+    Chams.Recolor(Record, Look)
+    Highlight.DepthMode = Look.Walls
+    Highlight.FillTransparency = Look.FillTransparency
+    Highlight.OutlineTransparency = Look.OutlineTransparency
     Record.HighlightVersion = State.ChamsVersion
-    Record.Highlight.Parent = Layers.Chams
 
     if Look.Pulse then
         local Rhythm = TweenInfo.new(0.8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true)
 
-        Record.Pulse = TweenService:Create(Record.Highlight, Rhythm, { FillTransparency = 1 })
+        Record.Pulse = TweenService:Create(Highlight, Rhythm, { FillTransparency = 1 })
         Record.Pulse:Play()
     end
 end
 
-Chams.Refresh = function(Record)
+Chams.Refresh = LPH_NO_VIRTUALIZE(function(Record)
     local Look = Record.Own and Style.OwnChams or Style.Chams
-    local Highlight = Record.Highlight
     local Wanted = Look.Enabled
         and Record.Alive
         and Record.Distance <= Look.Distance
@@ -2378,14 +2438,20 @@ Chams.Refresh = function(Record)
         return
     end
 
-    if not Highlight
-        or Highlight.Adornee ~= Record.Character
-        or Record.HighlightVersion ~= State.ChamsVersion
-        or Record.HighlightTone ~= Record.Tone
-    then
-        Chams.Attach(Record, Look)
+    if not Record.Highlight then
+        Record.Highlight = Create("Highlight", Layers.Chams, { Adornee = Record.Character })
     end
-end
+
+    if Record.HighlightVersion ~= State.ChamsVersion then
+        Chams.Restyle(Record, Look)
+    elseif Record.HighlightTint ~= Record.Tint then
+        Chams.Recolor(Record, Look)
+    end
+
+    if Record.Highlight.Adornee ~= Record.Character then
+        Record.Highlight.Adornee = Record.Character
+    end
+end)
 
 Bodies.Read = function(Prefix)
     local Get = Settings.Get
@@ -2465,26 +2531,28 @@ Bodies.Reset = function(Saved)
     table.clear(Saved)
 end
 
-Bodies.Skips = function(Object, Root, Record)
+Bodies.Skips = LPH_NO_VIRTUALIZE(function(Object, Root, Record)
     local Tool = Object:FindFirstAncestorOfClass("Tool")
 
     return Tool ~= nil and Tool ~= Root or Object == Record.Root
-end
+end)
 
-Bodies.Apply = function(Painting, Root, Record, Look)
-    if Painting.Root ~= Root or Painting.Version ~= State.BodyVersion then
+Bodies.Apply = LPH_NO_VIRTUALIZE(function(Painting, Root, Record, Look)
+    local Wanted = Look.Enabled and Root or nil
+
+    if Painting.Root ~= Wanted or Wanted and Painting.Version ~= State.BodyVersion then
         Bodies.Clear(Painting)
     end
 
-    if not Root or not Look.Enabled then
+    if not Wanted then
         return
     end
 
     if not Painting.Root then
-        Painting.Root = Root
+        Painting.Root = Wanted
         Painting.Version = State.BodyVersion
         Painting.Dirty = true
-        Painting.Signal = Root.DescendantAdded:Connect(function()
+        Painting.Signal = Wanted.DescendantAdded:Connect(function()
             Painting.Dirty = true
         end)
     end
@@ -2492,13 +2560,13 @@ Bodies.Apply = function(Painting, Root, Record, Look)
     if Painting.Dirty then
         Painting.Dirty = false
 
-        for _, Object in Root:GetDescendants() do
-            if BodyProperties[Object.ClassName] and not Bodies.Skips(Object, Root, Record) then
+        for _, Object in Wanted:GetDescendants() do
+            if BodyProperties[Object.ClassName] and not Bodies.Skips(Object, Wanted, Record) then
                 Bodies.Paint(Painting.Saved, Object, Look)
             end
         end
     end
-end
+end)
 
 Bodies.Clear = function(Painting)
     if Painting.Signal then
@@ -2510,7 +2578,7 @@ Bodies.Clear = function(Painting)
     Painting.Root = nil
 end
 
-Bodies.Refresh = function(Record)
+Bodies.Refresh = LPH_NO_VIRTUALIZE(function(Record)
     local Look = Style.Body
     local Hidden = Look.HideFriendly and Record.Priority == "Friendly"
 
@@ -2519,7 +2587,7 @@ Bodies.Refresh = function(Record)
     else
         Bodies.Apply(Record.BodyPaint, not Hidden and Record.Character or nil, Record, Look)
     end
-end
+end)
 
 Effects.Read = function(Prefix)
     local Get = Settings.Get
@@ -2595,7 +2663,7 @@ Effects.Fill = function(Slot, Character, Look, Kind)
     end
 end
 
-Effects.Apply = function(Slot, Character, Look, Kind)
+Effects.Apply = LPH_NO_VIRTUALIZE(function(Slot, Character, Look, Kind)
     local Wanted = Look.Enabled and Character or nil
 
     if Slot.Character == Wanted and Slot.Version == State.EffectVersion then
@@ -2609,9 +2677,9 @@ Effects.Apply = function(Slot, Character, Look, Kind)
     if Wanted then
         task.spawn(Protect, "Effects", Effects.Fill, Slot, Wanted, Look, Kind)
     end
-end
+end)
 
-Effects.Refresh = function(Record)
+Effects.Refresh = LPH_NO_VIRTUALIZE(function(Record)
     local Character = Record.Alive and Record.Character or nil
 
     Effects.Apply(Record.AuraSlot, Character, Record.Own and Style.Aura or Style.OtherAura, "aura")
@@ -2619,7 +2687,7 @@ Effects.Refresh = function(Record)
     if Record.Own then
         Effects.Apply(Record.ParticleSlot, Character, Style.Particles, "particle")
     end
-end
+end)
 
 Entities.Create = function(Player)
     return {
@@ -2636,15 +2704,15 @@ Entities.Create = function(Player)
         Health = 100,
         MaxHealth = 100,
         Level = 1,
-        Alpha = 0,
         Opacity = 1,
-        Pause = 0,
         Distance = math.huge,
         Priority = "Neutral",
-        Tone = "Default",
         Alive = false,
-        Shown = false,
         Blocked = false,
+        NextBind = 0,
+        NextSight = 0,
+        LastSeen = 0,
+        Hides = 0,
     }
 end
 
@@ -2656,8 +2724,6 @@ Entities.Add = function(Player)
 end
 
 Entities.Clear = function(Record)
-    Record.Shown = false
-    Record.Alpha = 0
     Overlay.Detach(Record)
     Arrows.Detach(Record)
     Radar.Detach(Record)
@@ -2678,21 +2744,30 @@ Entities.Remove = function(Player)
     end
 end
 
-Entities.Bind = function(Record, Character)
+Entities.NeedsBind = LPH_NO_VIRTUALIZE(function(Record, Character)
+    local Root = Record.Root
+
+    return Record.Character ~= Character
+        or not Root
+        or not Record.Humanoid
+        or Root.Parent ~= Character
+        or os.clock() > Record.NextBind
+end)
+
+Entities.Bind = LPH_NO_VIRTUALIZE(function(Record, Character)
     local Root = Character and Character:FindFirstChild("HumanoidRootPart")
-    local Complete = Root ~= nil
 
     Record.Character = Character
     Record.Root = Root
     Record.Head = Character and Character:FindFirstChild("Head") or Root
     Record.Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+    Record.NextBind = os.clock() + BindTime * (0.5 + math.random())
     Record.Body = {}
 
     for Index, Joint in Root and Joints or Nothing do
         local Part = Character:FindFirstChild(Joint[1])
         local Attachment = Part and Joint[2] and Part:FindFirstChild(Joint[2])
 
-        Complete = Complete and Part ~= nil
         Record.Joints[Index] = Attachment or Part or Root
         Record.Solid[Index] = Attachment == nil
 
@@ -2701,70 +2776,74 @@ Entities.Bind = function(Record, Character)
             Record.Sizes[#Record.Body] = BodySizes[Joint[1]]
         end
     end
+end)
 
-    Record.Complete = Complete and Record.Humanoid ~= nil
-    Record.Alpha = Root and Record.Alpha or 0
-end
-
-Entities.IsBlocked = function(Record)
-    if not State.NeedsSight or Record.Own or Record.Distance > LineRange then
+Entities.IsBlocked = LPH_NO_VIRTUALIZE(function(Record)
+    if not State.NeedsSight or Record.Own then
         return false
     end
 
     return Options.IsBlocked(World.Position, Record.Head) and Options.IsBlocked(World.Position, Record.Root)
-end
+end)
 
-Entities.Refresh = function(Record)
+Entities.UpdateSight = LPH_NO_VIRTUALIZE(function(Record)
+    local Now = os.clock()
+
+    if Now > Record.NextSight then
+        Record.NextSight = Now + SightTime * (0.5 + math.random())
+        Record.LastSeen = Entities.IsBlocked(Record) and Record.LastSeen or Now
+    end
+
+    Record.Blocked = Now - Record.LastSeen > HoldTime
+end)
+
+Entities.Paint = LPH_NO_VIRTUALIZE(function(Record)
+    if State.PaintLeft <= 0 then
+        return
+    end
+
+    local Start = os.clock()
+
+    Bodies.Refresh(Record)
+    Effects.Refresh(Record)
+    State.PaintLeft -= os.clock() - Start
+end)
+
+Entities.Refresh = LPH_NO_VIRTUALIZE(function(Record)
     local Character = Record.Player.Character
 
-    if Record.Character ~= Character or not Record.Complete or not Record.Root.Parent then
+    if Entities.NeedsBind(Record, Character) then
         Entities.Bind(Record, Character)
     end
 
-    local Humanoid = Record.Humanoid
-    local Alive = Record.Root ~= nil and Humanoid ~= nil and Humanoid.Health > 0
+    local Root, Humanoid = Record.Root, Record.Humanoid
 
-    Record.Alive = Alive
+    Record.Health = Humanoid and Humanoid.Health or 0
+    Record.Alive = Root ~= nil and Record.Health > 0
 
-    if Alive then
-        Record.Health = Humanoid.Health
+    if Record.Alive then
         Record.MaxHealth = math.max(Humanoid.MaxHealth, 1)
-        Record.Distance = (Record.Root.Position - State.Origin).Magnitude
+        Record.Distance = (Root.Position - State.Origin).Magnitude
         Record.Priority = Record.Own and "Neutral" or Options.GetPriority(Record.Player)
         Record.Tool = GetTool(Character)
-        Record.Blocked = Entities.IsBlocked(Record)
-        Record.Tone = Tones.Pick(Record)
+        Entities.UpdateSight(Record)
+        Record.Tint = Tones.Pick(Record)
     end
 
-    Overlay.Refresh(Record)
     Arrows.Refresh(Record)
     Radar.RefreshPlayer(Record)
     Chams.Refresh(Record)
-    Bodies.Refresh(Record)
-    Effects.Refresh(Record)
-end
+    Entities.Paint(Record)
+end)
 
-Entities.Fail = function(Record)
-    Record.Pause = os.clock() + ErrorPause
-    Protect("Players", Entities.Clear, Record)
-end
-
-Entities.Update = LPH_NO_VIRTUALIZE(function(DeltaTime)
-    local Count = #RecordList
+Entities.Update = LPH_NO_VIRTUALIZE(function()
     local Own = Records[LocalPlayer]
 
     State.Origin = Own and Own.Root and Own.Root.Position or World.Position
-    State.PlayerTurns = math.min(State.PlayerTurns + DeltaTime * PlayerRate * Count, Count)
+    State.PaintLeft = BuildTime
 
-    while State.PlayerTurns >= 1 do
-        State.PlayerTurns -= 1
-        State.PlayerIndex = State.PlayerIndex % Count + 1
-
-        local Record = RecordList[State.PlayerIndex]
-
-        if os.clock() > Record.Pause and not Protect("Players", Entities.Refresh, Record) then
-            Entities.Fail(Record)
-        end
+    for _, Record in RecordList do
+        Protect("Players", Entities.Refresh, Record)
     end
 end)
 
@@ -2831,16 +2910,16 @@ Finders.Houses = function(Found)
     end
 end
 
-Describe.GetCarValue = function(Car, Name)
+Describe.GetCarValue = LPH_NO_VIRTUALIZE(function(Car, Name)
     local Values = Car:FindFirstChild("CarState")
     local Value = Values and Values:GetAttribute(Name)
 
     return if Value == nil then Car:GetAttribute(Name) else Value
-end
+end)
 
-Describe.GetCarName = function(Car)
+Describe.GetCarName = LPH_NO_VIRTUALIZE(function(Car)
     return Describe.GetCarValue(Car, "Title") or Car:GetAttribute("CatalogName") or Car.Name
-end
+end)
 
 Describe.GetOwner = function(UserId)
     local Owner = Players:GetPlayerByUserId(UserId)
@@ -2981,9 +3060,13 @@ Markers.Compile = function()
     }
     State.MarkerVersion += 1
     State.LastSearch = 0
+
+    for _, Marker in MarkerList do
+        Marker.NextRefresh = 0
+    end
 end
 
-Markers.Detach = function(Marker)
+Markers.Detach = LPH_NO_VIRTUALIZE(function(Marker)
     if Marker.Drawn then
         Marker.Drawn.Holder:Destroy()
         Marker.Drawn = nil
@@ -2993,7 +3076,7 @@ Markers.Detach = function(Marker)
         Marker.Highlight:Destroy()
         Marker.Highlight = nil
     end
-end
+end)
 
 Markers.Attach = function(Marker, Objects, Look)
     local Holder = Create("Frame", nil, { BackgroundTransparency = 1, Visible = false })
@@ -3060,7 +3143,7 @@ Markers.GetText = function(Marker, Objects, Title, Details)
     return table.concat(Lines, "\n")
 end
 
-Markers.Refresh = function(Marker)
+Markers.Refresh = LPH_NO_VIRTUALIZE(function(Marker)
     local Objects = Style.Objects
     local Look = Objects.Groups[Marker.Group]
     local Alive = Marker.Part and Marker.Part:IsDescendantOf(workspace)
@@ -3090,8 +3173,7 @@ Markers.Refresh = function(Marker)
     end
 
     local Text = Markers.GetText(Marker, Objects, Title, Details)
-    local Opacity = Objects.Fade and math.clamp(1.2 - Distance / Look.Distance, 0.2, 1) or 1
-    local Alpha = math.round(Opacity * 20) / 20
+    local Alpha = Objects.Fade and Draw.GetOpacity(Distance, Look.Distance, 0.2, Drawn.Applied) or 1
 
     if Drawn.Text ~= Text then
         Drawn.Text = Text
@@ -3104,7 +3186,7 @@ Markers.Refresh = function(Marker)
     end
 
     Drawn.Holder.ZIndex = 10000 - math.floor(Distance)
-end
+end)
 
 Markers.Add = function(Object, Entry)
     local Marker = {
@@ -3113,6 +3195,7 @@ Markers.Add = function(Object, Entry)
         Title = Entry.Title,
         Part = Entry.Part,
         Distance = math.huge,
+        NextRefresh = 0,
     }
 
     MarkerMap[Object] = Marker
@@ -3155,26 +3238,35 @@ Markers.Search = function()
     end
 end
 
-Markers.Update = LPH_NO_VIRTUALIZE(function(DeltaTime)
-    if os.clock() - State.LastSearch > SearchTime then
-        State.LastSearch = os.clock()
+Markers.Update = LPH_NO_VIRTUALIZE(function()
+    local Now = os.clock()
+
+    if Now - State.LastSearch > SearchTime then
+        State.LastSearch = Now
         Protect("Objects", Markers.Search)
     end
 
+    local Finish = os.clock() + BuildTime
     local Count = #MarkerList
 
-    State.MarkerTurns = math.min(State.MarkerTurns + DeltaTime * MarkerRate * Count, Count)
-
-    while State.MarkerTurns >= 1 do
-        State.MarkerTurns -= 1
+    for _ = 1, Count do
         State.MarkerIndex = State.MarkerIndex % Count + 1
 
-        Protect("Objects", Markers.Refresh, MarkerList[State.MarkerIndex])
+        local Marker = MarkerList[State.MarkerIndex]
+
+        if Now > Marker.NextRefresh then
+            Marker.NextRefresh = Now + MarkerTime * (0.5 + math.random())
+            Protect("Objects", Markers.Refresh, Marker)
+        end
+
+        if os.clock() > Finish then
+            return
+        end
     end
 end)
 
-Markers.Render = LPH_NO_VIRTUALIZE(function(DeltaTime)
-    Markers.Update(DeltaTime)
+Markers.Render = LPH_NO_VIRTUALIZE(function()
+    Markers.Update()
 
     for _, Marker in MarkerList do
         local Drawn = Marker.Drawn
@@ -3299,12 +3391,12 @@ Radar.Resize = function(Look, Transparency)
     Radar.Corner.CornerRadius = UDim.new(Look.Round and 1 or 0, 0)
 end
 
-Radar.Detach = function(Owner)
+Radar.Detach = LPH_NO_VIRTUALIZE(function(Owner)
     if Owner.Blip then
         Owner.Blip.Holder:Destroy()
         Owner.Blip = nil
     end
-end
+end)
 
 Radar.Attach = function(Owner, Color, Name)
     local Look = Style.Radar
@@ -3347,25 +3439,28 @@ Radar.Attach = function(Owner, Color, Name)
     Holder.Parent = Radar.Blips
 end
 
-Radar.Refresh = function(Owner, Wanted, Color, Name)
+Radar.Refresh = LPH_NO_VIRTUALIZE(function(Owner, Wanted, Color, Name)
     local Blip = Owner.Blip
 
     if not Wanted then
         Radar.Detach(Owner)
-    elseif not Blip or Blip.Version ~= State.RadarVersion or Blip.Color ~= Color then
+    elseif not Blip or Blip.Version ~= State.RadarVersion then
         Radar.Attach(Owner, Color, Name)
+    elseif Blip.Color ~= Color then
+        Blip.Color = Color
+        Blip.Mark[Blip.Points and "ImageColor3" or "BackgroundColor3"] = Color
     end
-end
+end)
 
-Radar.RefreshPlayer = function(Record)
+Radar.RefreshPlayer = LPH_NO_VIRTUALIZE(function(Record)
     local Look = Style.Radar
     local Wanted = Look.Enabled
         and Record.Alive
         and not Record.Own
         and not (Look.HideFriendly and Record.Priority == "Friendly")
 
-    Radar.Refresh(Record, Wanted, Style.Tones[Record.Tone] or Look.Color, Record.Player.Name)
-end
+    Radar.Refresh(Record, Wanted, Record.Tint or Look.Color, Record.Player.Name)
+end)
 
 Radar.Place = LPH_NO_VIRTUALIZE(function(Owner, Look, Position, Direction)
     local Blip = Owner.Blip
@@ -4429,18 +4524,14 @@ Preview.Create = function()
         ZIndex = 2,
     })
     Preview.Record = Entities.Create(LocalPlayer)
-    Preview.Record.Alpha = 1
     Preview.Record.Distance = 25
     Preview.Record.Fake = "Glock 19 Gen 3"
     Preview.Record.Parent = Preview.Layer
-    Preview.Record.Shown = true
 end
 
 Preview.Bind = function(Record, Model)
-    Overlay.Detach(Record)
     Entities.Bind(Record, Model)
     Record.Humanoid = nil
-    Record.Alpha = 1
 end
 
 Preview.Update = LPH_NO_VIRTUALIZE(function(DeltaTime)
@@ -4461,13 +4552,14 @@ Preview.Update = LPH_NO_VIRTUALIZE(function(DeltaTime)
     local Camera, Size = Esp.Camera, Esp.Viewport.Size
 
     View.Set(Window, Camera.CFrame, Camera.FieldOfView, Size.X.Offset, Size.Y.Offset)
-    State.Builds = math.max(State.Builds, 1)
+    State.BuildLeft = BuildTime
     Record.Health = 60 + 40 * math.sin(os.clock() * 1.5)
     Overlay.Update(Record, Window, DeltaTime)
 end)
 
 Visuals.AddSteps = function()
     for _, Step in {
+        { Name = "Settings", Callback = Settings.Update },
         { Name = "Field of view", Callback = Lens.Update },
         { Name = "Camera", Callback = View.Update },
         { Name = "Clean view", Callback = Clean.Update },
@@ -4488,6 +4580,7 @@ end
 Visuals.AddSettings = function()
     Settings.Add("Colors", Tones.Compile)
     Settings.Add("Sight", Entities.CompileSight)
+    Settings.Add("Player rules", Overlay.CompileRules)
     Settings.Add("Player ESP", Overlay.Compile)
     Settings.Add("Arrows", Arrows.Compile)
     Settings.Add("Chams", Chams.Compile)
@@ -4568,11 +4661,23 @@ Visuals.CheckSteps = function()
     end
 end
 
+Visuals.CheckPlayers = function()
+    for _, Record in RecordList do
+        local Problem = Record.LastProblem
+
+        if Record.Hides > FlickerLimit then
+            Visuals.Report("Flicker " .. Problem, Record.Player.Name .. " flickers, hidden because: " .. Problem)
+        end
+
+        Record.Hides = 0
+    end
+end
+
 Visuals.Watch = function()
     while State.Running do
-        Protect("Settings", Settings.Update)
         Visuals.CheckSteps()
-        task.wait(SettingsTime)
+        Visuals.CheckPlayers()
+        task.wait(CheckTime)
     end
 end
 
