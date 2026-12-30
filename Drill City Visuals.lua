@@ -83,6 +83,9 @@ local AccurateRange = 250
 local LineRange = 1000
 local LookingCosine = math.cos(math.rad(12))
 local ErrorPause = 2
+local SlowTime = 0.05
+local SlowLimit = 10
+local StopTime = 2
 local CleanTime = 0.25
 local WatchTime = 1
 local ClockSpeed = 12
@@ -112,7 +115,7 @@ local State = {
     PlayerIndex = 0,
     MarkerTurns = 0,
     MarkerIndex = 0,
-    LastSettings = 0,
+    LastDraw = 0,
     LastSearch = 0,
     LastClean = 0,
     BarPhase = 0,
@@ -663,14 +666,6 @@ Settings.HasChanged = function(Group)
 end
 
 Settings.Update = function()
-    local Now = os.clock()
-
-    if Now - State.LastSettings < SettingsTime then
-        return
-    end
-
-    State.LastSettings = Now
-
     for _, Group in Groups do
         if Settings.HasChanged(Group) then
             Settings.Run(Group)
@@ -1212,9 +1207,6 @@ Overlay.Compile = function()
     local Get = Settings.Get
     local Look = { Enabled = Get("PlayerEsp") == true }
 
-    Style.Players = Look
-    Overlay.Invalidate()
-
     Look.Self = Get("EspSelf")
     Look.OnlyVisible = Get("EspOnlyVisible")
     Look.HideFriendly = Get("EspHideFriendly")
@@ -1268,6 +1260,9 @@ Overlay.Compile = function()
             Colors = Settings.GetColors("EspDistance"),
         }
     end
+
+    Style.Players = Look
+    Overlay.Invalidate()
 end
 
 Overlay.GetCornerTimes = function(Corner, Length, Rotation)
@@ -3184,7 +3179,7 @@ Markers.Render = LPH_NO_VIRTUALIZE(function(DeltaTime)
     for _, Marker in MarkerList do
         local Drawn = Marker.Drawn
 
-        if Drawn then
+        if Drawn and Marker.Part then
             local X, Y = View.Project(World, GetPosition(Marker.Part))
             local Visible = X ~= nil and X > -100 and Y > -100 and X < World.Width + 100 and Y < World.Height + 100
 
@@ -3416,7 +3411,7 @@ Radar.Render = LPH_NO_VIRTUALIZE(function()
     end
 
     for _, Marker in Look.Objects and MarkerList or Nothing do
-        if Marker.Blip then
+        if Marker.Blip and Marker.Part then
             Radar.Place(Marker, Look, GetPosition(Marker.Part))
         end
     end
@@ -4473,7 +4468,6 @@ end)
 
 Visuals.AddSteps = function()
     for _, Step in {
-        { Name = "Settings", Callback = Settings.Update },
         { Name = "Field of view", Callback = Lens.Update },
         { Name = "Camera", Callback = View.Update },
         { Name = "Clean view", Callback = Clean.Update },
@@ -4487,7 +4481,7 @@ Visuals.AddSteps = function()
         { Name = "Yourself", Callback = Cosmetics.Render },
         { Name = "Preview", Callback = Preview.Update },
     } do
-        table.insert(Steps, { Name = Step.Name, Callback = Step.Callback, Pause = 0 })
+        table.insert(Steps, { Name = Step.Name, Callback = Step.Callback, Waiting = 0, Slow = 0 })
     end
 end
 
@@ -4526,6 +4520,7 @@ end
 Visuals.Prepare = function()
     View.Update()
     Visuals.AddLayers()
+    Assets.GetImage("Glow.png")
     Radar.Create()
     Preview.Create()
     Visuals.AddSettings()
@@ -4550,6 +4545,35 @@ Visuals.Start = function(Given)
 
     Flags = Options.Library.Flags
     State.Running = Protect("Start", Visuals.Prepare)
+    State.LastDraw = os.clock()
+    task.spawn(Visuals.Watch)
+end
+
+Visuals.Report = function(Name, Text)
+    if not Reported[Name] then
+        Reported[Name] = true
+        Options.Library.Log("Warning", "Visuals, " .. Text)
+    end
+end
+
+Visuals.CheckSteps = function()
+    for _, Step in Steps do
+        if Step.Waiting > 0 then
+            Visuals.Report(Step.Name .. " waiting", Step.Name .. " is waiting for something")
+        end
+    end
+
+    if os.clock() - State.LastDraw > StopTime then
+        Visuals.Report("Loop", "the drawing loop stopped")
+    end
+end
+
+Visuals.Watch = function()
+    while State.Running do
+        Protect("Settings", Settings.Update)
+        Visuals.CheckSteps()
+        task.wait(SettingsTime)
+    end
 end
 
 Visuals.Pause = function(Paused)
@@ -4562,22 +4586,39 @@ Visuals.Pause = function(Paused)
     end
 end
 
+Visuals.RunStep = LPH_NO_VIRTUALIZE(function(Step, DeltaTime)
+    local Start = os.clock()
+
+    Step.Waiting += 1
+    Protect(Step.Name, Step.Callback, DeltaTime)
+    Step.Waiting -= 1
+
+    local Time = os.clock() - Start
+
+    if Time > SlowTime then
+        Step.Slow += 1
+    end
+
+    if Step.Slow == SlowLimit then
+        Visuals.Report(Step.Name .. " slow", string.format("%s is slow, %d ms", Step.Name, Time * 1000))
+    end
+end)
+
 Visuals.Render = LPH_NO_VIRTUALIZE(function(DeltaTime)
-    local Now = os.clock()
     local Paused = Flags.PerformanceSaver == true
 
     if not State.Running then
         return
     end
 
+    State.LastDraw = os.clock()
+
     if State.Paused ~= Paused then
         Visuals.Pause(Paused)
     end
 
     for _, Step in Paused and Nothing or Steps do
-        if Now >= Step.Pause and not Protect(Step.Name, Step.Callback, DeltaTime) then
-            Step.Pause = Now + ErrorPause
-        end
+        task.spawn(Visuals.RunStep, Step, DeltaTime)
     end
 end)
 
