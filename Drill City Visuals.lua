@@ -31,7 +31,6 @@ local Terrain = workspace.Terrain
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local PlayerScripts = LocalPlayer:WaitForChild("PlayerScripts")
 local GunConfig = require(Shared:WaitForChild("GunConfig"))
-local RidingVehicle = require(Shared:WaitForChild("RidingVehicle"))
 local Modules = {}
 local Options = {}
 local Flags = {}
@@ -147,6 +146,8 @@ local Style = {
 
 local Connections = {}
 local Reported = {}
+local Messages = {}
+local Events = {}
 local Groups = {}
 local Readers = setmetatable({}, { __mode = "k" })
 local Steps = {}
@@ -534,11 +535,23 @@ local Protect = LPH_NO_VIRTUALIZE(function(Name, Callback, ...)
 
     if not Reported[Text] then
         Reported[Text] = true
-        Options.Library.Log("Error", "Visuals, " .. Text)
+        table.insert(Messages, { "Error", "Visuals, " .. Text })
     end
 
     return false
 end)
+
+local Ask = function(Callback, ...)
+    local Result = nil
+
+    task.spawn(function(...)
+        local Success, Value = pcall(Callback, ...)
+
+        Result = Success and Value or nil
+    end, ...)
+
+    return Result
+end
 
 local Load = function(Module, ...)
     for _, Name in { ... } do
@@ -2155,7 +2168,7 @@ Status.Stance = LPH_NO_VIRTUALIZE(function(Record)
 end)
 
 Status.Car = LPH_NO_VIRTUALIZE(function(Record)
-    local Vehicle = Record.Humanoid and RidingVehicle.of(Record.Humanoid)
+    local Vehicle = Describe.GetVehicle(Record.Humanoid)
 
     return Vehicle and Describe.GetCarName(Vehicle) or nil
 end)
@@ -2211,11 +2224,11 @@ Pictures.CreateGun = function(Name, Item)
 end
 
 Pictures.Create = function(Name, Item)
-    local Success, Icon = pcall(Pictures.CreateGun, Name, Item)
+    local Icon = Ask(Pictures.CreateGun, Name, Item)
     local Images = Modules.InventoryConfig.Images
     local Image = Images and Images[Name]
 
-    if Success and Icon then
+    if Icon then
         return Icon
     end
 
@@ -2931,6 +2944,15 @@ Describe.GetCarValue = LPH_NO_VIRTUALIZE(function(Car, Name)
     return if Value == nil then Car:GetAttribute(Name) else Value
 end)
 
+Describe.GetVehicle = LPH_NO_VIRTUALIZE(function(Humanoid)
+    local Seat = Humanoid and Humanoid.SeatPart
+    local Seats = Seat and Seat.Parent
+    local Vehicle = Seats and Seats.Parent
+    local Riding = Vehicle and Vehicle:IsA("Model") and Vehicle:FindFirstChild("Seats") == Seats
+
+    return Riding and Vehicle or nil
+end)
+
 Describe.GetCarName = LPH_NO_VIRTUALIZE(function(Car)
     return Describe.GetCarValue(Car, "Title") or Car:GetAttribute("CatalogName") or Car.Name
 end)
@@ -2989,7 +3011,7 @@ Describe.Cars = function(Marker, Look)
         return nil
     end
 
-    if Own and Own.Humanoid and RidingVehicle.of(Own.Humanoid) == Car then
+    if Own and Describe.GetVehicle(Own.Humanoid) == Car then
         return nil
     end
 
@@ -3768,7 +3790,7 @@ Lens.Compile = function()
     end
 
     if Hooks.base then
-        Modules.FieldOfView.release()
+        Ask(Modules.FieldOfView.release)
     end
 end
 
@@ -4573,6 +4595,7 @@ end)
 
 Visuals.AddSteps = function()
     for _, Step in {
+        { Name = "Shots and hits", Callback = Visuals.RunEvents },
         { Name = "Settings", Callback = Settings.Update },
         { Name = "Field of view", Callback = Lens.Update },
         { Name = "Camera", Callback = View.Update },
@@ -4659,8 +4682,16 @@ end
 Visuals.Report = function(Name, Text)
     if not Reported[Name] then
         Reported[Name] = true
-        Options.Library.Log("Warning", "Visuals, " .. Text)
+        table.insert(Messages, { "Warning", "Visuals, " .. Text })
     end
+end
+
+Visuals.ShowMessages = function()
+    for _, Message in Messages do
+        Options.Library.Log(table.unpack(Message))
+    end
+
+    table.clear(Messages)
 end
 
 Visuals.CheckSteps = function()
@@ -4751,8 +4782,11 @@ Visuals.Watch = function()
         Visuals.CheckSteps()
         Visuals.CheckPlayers()
         Protect("Nearby check", Visuals.CheckNearby)
+        Visuals.ShowMessages()
         task.wait(CheckTime)
     end
+
+    Visuals.ShowMessages()
 end
 
 Visuals.Pause = function(Paused)
@@ -4801,16 +4835,27 @@ Visuals.Render = LPH_NO_VIRTUALIZE(function(DeltaTime)
     end
 end)
 
-Visuals.OnShot = function(Shot)
-    if State.Running then
-        Protect("Tracers", Tracers.OnShot, Shot)
+Visuals.AddEvent = function(...)
+    if State.Running and not State.Paused then
+        table.insert(Events, { ... })
     end
 end
 
-Visuals.OnHit = function(Part)
-    if State.Running then
-        Protect("Hits", Hits.OnHit, Part)
+Visuals.RunEvents = LPH_NO_VIRTUALIZE(function()
+    local Event = table.remove(Events, 1)
+
+    while Event do
+        Protect(table.unpack(Event))
+        Event = table.remove(Events, 1)
     end
+end)
+
+Visuals.OnShot = function(Shot)
+    Visuals.AddEvent("Tracers", Tracers.OnShot, Shot)
+end
+
+Visuals.OnHit = function(Part)
+    Visuals.AddEvent("Hits", Hits.OnHit, Part)
 end
 
 Visuals.RestoreGame = function()
@@ -4827,7 +4872,7 @@ Visuals.RestoreGame = function()
     if State.Zoom > 0 then
         workspace.CurrentCamera.FieldOfView = State.ZoomFrom
     elseif Hooks.base then
-        Modules.FieldOfView.release()
+        Ask(Modules.FieldOfView.release)
     end
 end
 
